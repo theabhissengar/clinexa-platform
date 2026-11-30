@@ -475,7 +475,10 @@ describe('OrdersService', () => {
     const noteActivity = activityCalls.find(
       (call) => call[0].data.kind === 'note_added',
     );
-    expect(noteActivity?.[0]?.data.metadata).toEqual({ noteId: 'note-1' });
+    expect(noteActivity?.[0]?.data.metadata).toEqual({
+      noteId: 'note-1',
+      visibility: NoteVisibility.PRIVATE,
+    });
   });
 
   it('requires Class D for adjustments and soft-delete', async () => {

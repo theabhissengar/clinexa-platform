@@ -5,12 +5,29 @@ const ORDER_PRODUCT_STATUS_LABELS: Partial<Record<OrderStatus, string>> = {
   PAYMENT_PENDING: "Pending Payment",
   AWAITING_CLINICAL_REVIEW: "Medical Review",
   CLINICAL_APPROVED: "Clinical Approved",
-  CLINICAL_DECLINED: "Clinical Declined",
+  CLINICAL_DECLINED: "Failed",
   AWAITING_FULFILLMENT: "Processing",
-  FULFILLED: "Shipped",
+  FULFILLED: "Shipping",
   CANCELLED: "Cancelled",
+  FAILED: "Failed",
   REFUNDED: "Refunded",
 };
+
+export function isOrderDispatched(order: {
+  shippedAt?: string | null;
+  trackingNumber?: string | null;
+}): boolean {
+  return Boolean(
+    order.shippedAt || (order.trackingNumber && order.trackingNumber.trim()),
+  );
+}
+
+export function shippingSubLabel(order: {
+  shippedAt?: string | null;
+  trackingNumber?: string | null;
+}): "Dispatched" | "Ready to ship" {
+  return isOrderDispatched(order) ? "Dispatched" : "Ready to ship";
+}
 
 export function formatMoneyCents(cents: number, currency = "USD"): string {
   const amount = (cents / 100).toFixed(2);

@@ -3,8 +3,17 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 
-import { AppSelect } from "@/components/patterns";
+import {
+  AppSelect,
+  ClinexaPage,
+  EntityDetailHeader,
+  EntityDetailLeading,
+  FormSection,
+  PageBody,
+} from "@/components/patterns";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -333,6 +342,7 @@ export function GuardianOrderCreatePage() {
     setSaving(true);
     try {
       const created = await createAdminOrder(payload);
+      toast.success("Order created.");
       router.push(`/guardian/orders/${created.id}`);
     } catch (err) {
       setError(getErrorMessage(err, "Unable to create order."));
@@ -342,31 +352,36 @@ export function GuardianOrderCreatePage() {
   }
 
   return (
-    <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 px-4 py-8 md:px-6">
-      <div>
-        <Link
-          href="/guardian/orders"
-          className="text-sm text-muted-foreground underline-offset-4 hover:underline"
-        >
-          ← All orders
-        </Link>
-        <h1 className="mt-3 text-2xl font-semibold tracking-tight">
-          Create order
-        </h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Guardian administrative create. Search for a patient by name or email,
-          then add line items. Totals follow domain rules on the API.
-        </p>
-      </div>
+    <ClinexaPage width="form" className="gap-6">
+      <EntityDetailHeader
+        leading={
+          <EntityDetailLeading>
+            <Link
+              href="/guardian/orders"
+              className="underline-offset-4 hover:underline"
+            >
+              ← All orders
+            </Link>
+          </EntityDetailLeading>
+        }
+        title="Create order"
+        identifier="Guardian administrative create · Totals follow domain rules on the API"
+      />
 
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      {error ? (
+        <Alert variant="destructive" role="alert">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
 
-      <form className="space-y-6" onSubmit={onSubmit}>
-        <section className="rounded-md border border-border p-4">
-          <h2 className="text-sm font-semibold tracking-tight">Patient</h2>
-          <div className="mt-3 space-y-3">
+      <PageBody dense>
+        <form className="space-y-5" onSubmit={onSubmit}>
+          <FormSection
+            title="Patient"
+            description="Search for an active patient by name or email to bind customer and address snapshots."
+          >
             {selectedPatient ? (
-              <div className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-border bg-muted/30 px-3 py-2">
+              <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-muted/30 px-3 py-2.5">
                 <div className="text-sm">
                   <div className="font-medium">
                     {userDisplayName(selectedPatient)}
@@ -391,13 +406,13 @@ export function GuardianOrderCreatePage() {
                 </Button>
               </div>
             ) : (
-              <div className="relative space-y-1">
+              <div className="relative space-y-1.5">
                 <Label htmlFor="patientSearch">Search by name or email</Label>
                 <Input
                   id="patientSearch"
                   value={patientQuery}
                   onChange={(event) => onPatientQueryChange(event.target.value)}
-                  placeholder="e.g. Avery, or dev.patient.001@clinexa.test"
+                  placeholder="e.g. Avery, or patient@example.com"
                   autoComplete="off"
                 />
                 {patientSearchLoading ? (
@@ -417,7 +432,7 @@ export function GuardianOrderCreatePage() {
                   </p>
                 ) : null}
                 {patientResults.length > 0 ? (
-                  <ul className="absolute z-10 mt-1 max-h-56 w-full overflow-auto rounded-md border border-border bg-background shadow-md">
+                  <ul className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-lg border border-border bg-popover shadow-md">
                     {patientResults.map((user) => (
                       <li key={user.id}>
                         <button
@@ -438,178 +453,176 @@ export function GuardianOrderCreatePage() {
                 ) : null}
               </div>
             )}
-          </div>
-        </section>
+          </FormSection>
 
-        <section className="rounded-md border border-border p-4">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold tracking-tight">Line items</h2>
-            {lines.length < 3 ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  setLines((prev) => [
-                    ...prev,
-                    { variantId: "", quantity: "1" },
-                  ])
-                }
-              >
-                Add line
-              </Button>
-            ) : null}
-          </div>
-          <div className="mt-3 space-y-3">
-            {lines.map((line, index) => (
-              <div
-                key={index}
-                className="grid gap-3 sm:grid-cols-[1fr_120px_auto]"
-              >
-                <div className="space-y-1">
-                  <Label htmlFor={`variant-${index}`}>Variant ID</Label>
-                  <Input
-                    id={`variant-${index}`}
-                    required={index === 0}
-                    value={line.variantId}
-                    onChange={(event) =>
-                      updateLine(index, { variantId: event.target.value })
+          <FormSection
+            title="Line items"
+            description="Add up to 3 product variants by Variant ID."
+          >
+            <div className="space-y-3">
+              {lines.length < 3 ? (
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setLines((prev) => [
+                        ...prev,
+                        { variantId: "", quantity: "1" },
+                      ])
                     }
-                  />
+                  >
+                    Add line
+                  </Button>
                 </div>
-                <div className="space-y-1">
-                  <Label htmlFor={`qty-${index}`}>Quantity</Label>
-                  <Input
-                    id={`qty-${index}`}
-                    type="number"
-                    min={1}
-                    required={index === 0 || Boolean(line.variantId.trim())}
-                    value={line.quantity}
-                    onChange={(event) =>
-                      updateLine(index, { quantity: event.target.value })
-                    }
-                  />
-                </div>
-                {lines.length > 1 ? (
-                  <div className="flex items-end">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        setLines((prev) => prev.filter((_, i) => i !== index))
+              ) : null}
+              {lines.map((line, index) => (
+                <div
+                  key={index}
+                  className="grid gap-3 sm:grid-cols-[1fr_120px_auto]"
+                >
+                  <div className="space-y-1">
+                    <Label htmlFor={`variant-${index}`}>Variant ID</Label>
+                    <Input
+                      id={`variant-${index}`}
+                      required={index === 0}
+                      value={line.variantId}
+                      onChange={(event) =>
+                        updateLine(index, { variantId: event.target.value })
                       }
-                    >
-                      Remove
-                    </Button>
+                    />
                   </div>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        </section>
+                  <div className="space-y-1">
+                    <Label htmlFor={`qty-${index}`}>Quantity</Label>
+                    <Input
+                      id={`qty-${index}`}
+                      type="number"
+                      min={1}
+                      required={index === 0 || Boolean(line.variantId.trim())}
+                      value={line.quantity}
+                      onChange={(event) =>
+                        updateLine(index, { quantity: event.target.value })
+                      }
+                    />
+                  </div>
+                  {lines.length > 1 ? (
+                    <div className="flex items-end">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setLines((prev) => prev.filter((_, i) => i !== index))
+                        }
+                      >
+                        Remove
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </FormSection>
 
-        <section className="rounded-md border border-border p-4">
-          <h2 className="text-sm font-semibold tracking-tight">
-            Shipping address
-          </h2>
-          <div className="mt-3">
+          <FormSection title="Shipping address">
             <AddressFields
               prefix="shipping"
               value={shipping}
               onChange={setShipping}
             />
-          </div>
-        </section>
+          </FormSection>
 
-        <section className="rounded-md border border-border p-4">
-          <h2 className="text-sm font-semibold tracking-tight">
-            Billing address
-          </h2>
-          <div className="mt-3">
+          <FormSection title="Billing address">
             <AddressFields
               prefix="billing"
               value={billing}
               onChange={setBilling}
             />
-          </div>
-        </section>
+          </FormSection>
 
-        <section className="rounded-md border border-border p-4">
-          <h2 className="text-sm font-semibold tracking-tight">
-            Optional totals & status
-          </h2>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1">
-              <Label htmlFor="shippingTotalCents">Shipping (cents)</Label>
-              <Input
-                id="shippingTotalCents"
-                type="number"
-                value={shippingTotalCents}
-                onChange={(event) => setShippingTotalCents(event.target.value)}
-              />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="taxTotalCents">Tax (cents)</Label>
-              <Input
-                id="taxTotalCents"
-                type="number"
-                value={taxTotalCents}
-                onChange={(event) => setTaxTotalCents(event.target.value)}
-              />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="discountTotalCents">Discount (cents)</Label>
-              <Input
-                id="discountTotalCents"
-                type="number"
-                value={discountTotalCents}
-                onChange={(event) => setDiscountTotalCents(event.target.value)}
-                disabled={Boolean(couponCode.trim())}
-              />
-            </div>
-            <div className="space-y-1 sm:col-span-3">
-              <Label htmlFor="couponCode">Coupon code</Label>
-              <Input
-                id="couponCode"
-                value={couponCode}
-                onChange={(event) => setCouponCode(event.target.value)}
-                placeholder="Optional — Promotions calculates discounts"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="initialStatus">Initial status</Label>
-              <AppSelect
-                value={initialStatus}
-                onValueChange={(next) =>
-                  setInitialStatus(
-                    next as "DRAFT" | "PAYMENT_PENDING",
-                  )
-                }
-                aria-label="Initial status"
-                className="w-full"
-                options={[
-                  { value: "DRAFT", label: "DRAFT" },
-                  { value: "PAYMENT_PENDING", label: "PAYMENT_PENDING" },
-                ]}
-              />
-            </div>
-          </div>
-        </section>
-
-        <div className="flex gap-2">
-          <Button type="submit" disabled={saving || !selectedPatient}>
-            {saving ? "Creating…" : "Create order"}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            render={<Link href="/guardian/orders" />}
+          <FormSection
+            title="Optional totals & status"
+            description="Amounts are integer minor units (cents)."
           >
-            Cancel
-          </Button>
-        </div>
-      </form>
-    </main>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label htmlFor="shippingTotalCents">Shipping (cents)</Label>
+                <Input
+                  id="shippingTotalCents"
+                  type="number"
+                  value={shippingTotalCents}
+                  onChange={(event) =>
+                    setShippingTotalCents(event.target.value)
+                  }
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="taxTotalCents">Tax (cents)</Label>
+                <Input
+                  id="taxTotalCents"
+                  type="number"
+                  value={taxTotalCents}
+                  onChange={(event) => setTaxTotalCents(event.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="discountTotalCents">Discount (cents)</Label>
+                <Input
+                  id="discountTotalCents"
+                  type="number"
+                  value={discountTotalCents}
+                  onChange={(event) =>
+                    setDiscountTotalCents(event.target.value)
+                  }
+                  disabled={Boolean(couponCode.trim())}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="initialStatus">Initial status</Label>
+                <AppSelect
+                  value={initialStatus}
+                  onValueChange={(next) =>
+                    setInitialStatus(next as "DRAFT" | "PAYMENT_PENDING")
+                  }
+                  aria-label="Initial status"
+                  className="w-full"
+                  options={[
+                    { value: "DRAFT", label: "Draft" },
+                    { value: "PAYMENT_PENDING", label: "Pending Payment" },
+                  ]}
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <Label htmlFor="couponCode">Coupon code</Label>
+                <Input
+                  id="couponCode"
+                  value={couponCode}
+                  onChange={(event) => setCouponCode(event.target.value)}
+                  placeholder="Optional — Promotions calculates discounts"
+                />
+              </div>
+            </div>
+          </FormSection>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="submit"
+              loading={saving}
+              disabled={saving || !selectedPatient}
+            >
+              Create order
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              render={<Link href="/guardian/orders" />}
+            >
+              Cancel
+            </Button>
+          </div>
+        </form>
+      </PageBody>
+    </ClinexaPage>
   );
 }

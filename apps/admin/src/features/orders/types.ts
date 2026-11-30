@@ -7,6 +7,7 @@ export type OrderStatus =
   | "AWAITING_FULFILLMENT"
   | "FULFILLED"
   | "CANCELLED"
+  | "FAILED"
   | "REFUNDED";
 
 export type OrderType = "ONE_TIME" | "SUBSCRIPTION_INITIAL" | "SUBSCRIPTION_RENEWAL";
@@ -119,10 +120,18 @@ export type OrderDetail = OrderListItem & {
 
 export type NoteVisibility = "PRIVATE" | "USER_VISIBLE";
 
+export type NoteAuthor = {
+  id: string;
+  displayName: string;
+  email: string;
+};
+
 export type OrderNote = {
   id: string;
   orderId: string;
   authorUserId: string;
+  authorName?: string | null;
+  author?: NoteAuthor | null;
   body: string;
   visibility: NoteVisibility;
   createdAt: string;

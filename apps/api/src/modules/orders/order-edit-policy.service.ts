@@ -46,7 +46,11 @@ export class OrderEditPolicyService {
     status: OrderStatus,
     field: OrderEditableField,
   ): void {
-    if (status === OrderStatus.CANCELLED || status === OrderStatus.REFUNDED) {
+    if (
+      status === OrderStatus.CANCELLED ||
+      status === OrderStatus.FAILED ||
+      status === OrderStatus.REFUNDED
+    ) {
       throw new BadRequestException({
         code: ErrorCodes.ORD_EDIT_FORBIDDEN,
         message: `Field ${field} cannot be edited on terminal status ${status}`,

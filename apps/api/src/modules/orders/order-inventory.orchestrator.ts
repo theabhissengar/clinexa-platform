@@ -42,7 +42,8 @@ export class OrderInventoryOrchestrator {
         await this.commitIfPending(orderId, actorUserId, tx);
         return;
       case 'restock_on_post_fulfill_refund':
-        await this.restockIfCommitted(orderId, actorUserId, tx);
+        // Refunds (including post-fulfillment refunds) are financial actions only
+        // and NEVER automatically restock inventory. Manual restock applies instead.
         return;
       default:
         return;
@@ -73,6 +74,7 @@ export class OrderInventoryOrchestrator {
     if (
       (toStatus === OrderStatus.CANCELLED ||
         toStatus === OrderStatus.CLINICAL_DECLINED ||
+        toStatus === OrderStatus.FAILED ||
         (toStatus === OrderStatus.REFUNDED &&
           fromStatus !== OrderStatus.FULFILLED)) &&
       reservation?.status === ReservationStatus.PENDING
@@ -83,10 +85,24 @@ export class OrderInventoryOrchestrator {
 
     if (
       fromStatus === OrderStatus.FULFILLED &&
+      toStatus === OrderStatus.CANCELLED &&
+      reservation?.status === ReservationStatus.COMMITTED
+    ) {
+      await this.restockIfEligibleNonDispatchedNonRx(
+        orderId,
+        reservation.id,
+        actorUserId,
+        tx,
+      );
+      return;
+    }
+
+    if (
+      fromStatus === OrderStatus.FULFILLED &&
       toStatus === OrderStatus.REFUNDED &&
       reservation?.status === ReservationStatus.COMMITTED
     ) {
-      await this.restock.restockCommittedReservation(
+      await this.restockIfEligibleNonDispatchedNonRx(
         orderId,
         reservation.id,
         actorUserId,
@@ -133,10 +149,24 @@ export class OrderInventoryOrchestrator {
     tx: Tx,
   ): Promise<void> {
     const reservation = await this.reservations.findByOrderId(orderId, tx);
-    if (!reservation || reservation.status !== ReservationStatus.PENDING) {
+    if (!reservation) {
       return;
     }
-    await this.reservations.release(reservation.id, actorUserId, tx);
+    if (reservation.status === ReservationStatus.PENDING) {
+      await this.reservations.release(reservation.id, actorUserId, tx);
+      return;
+    }
+    // Ready-to-ship (non-dispatched) cancellation on a committed non-Rx order
+    // may restock once idempotently; dispatched or Rx orders never auto-restock.
+    if (reservation.status === ReservationStatus.COMMITTED) {
+      await this.restockIfEligibleNonDispatchedNonRx(
+        orderId,
+        reservation.id,
+        actorUserId,
+        tx,
+        true,
+      );
+    }
   }
 
   private async commitIfPending(
@@ -157,18 +187,42 @@ export class OrderInventoryOrchestrator {
     await this.reservations.commit(reservation.id, actorUserId, tx);
   }
 
-  private async restockIfCommitted(
+  /**
+   * Restock a committed reservation ONLY when the order is non-dispatched
+   * (no shippedAt and no trackingNumber) AND non-Rx. Dispatched refunds and Rx
+   * orders must never auto-restock; manual warehouse/pharmacy restock applies.
+   */
+  private async restockIfEligibleNonDispatchedNonRx(
     orderId: string,
+    reservationId: string,
     actorUserId: string | undefined,
     tx: Tx,
+    requireCancelledStatus = false,
   ): Promise<void> {
-    const reservation = await this.reservations.findByOrderId(orderId, tx);
-    if (!reservation || reservation.status !== ReservationStatus.COMMITTED) {
+    const order = await tx.order.findUnique({
+      where: { id: orderId },
+      select: {
+        status: true,
+        isRxOrder: true,
+        shippedAt: true,
+        trackingNumber: true,
+      },
+    });
+    if (!order) {
+      return;
+    }
+    if (requireCancelledStatus && order.status !== OrderStatus.CANCELLED) {
+      return;
+    }
+    const isDispatched = Boolean(
+      order.shippedAt || (order.trackingNumber && order.trackingNumber.trim()),
+    );
+    if (isDispatched || order.isRxOrder) {
       return;
     }
     await this.restock.restockCommittedReservation(
       orderId,
-      reservation.id,
+      reservationId,
       actorUserId,
       tx,
     );

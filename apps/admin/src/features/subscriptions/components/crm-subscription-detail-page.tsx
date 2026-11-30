@@ -43,7 +43,7 @@ import {
   getErrorMessage,
   statusLabel,
 } from "@/features/subscriptions/lib/format";
-import { NotesTimeline } from "@/features/shared/components/notes-timeline";
+import { EntityNotesPanel } from "@/features/shared/components/entity-notes-panel";
 import { ModuleDetailSearch } from "@/features/shared/components/module-detail-search";
 import { RelatedEntityTree } from "@/features/shared/components/related-entity-tree";
 import type {
@@ -676,22 +676,53 @@ export function CrmSubscriptionDetailPage() {
           </DetailSection>
         )}
 
-        <DetailSection title="Notes & activity" id="notes">
-          <NotesTimeline
+        <DetailSection
+          title="Subscription Notes"
+          description="Private internal staff notes and customer-visible notes. Separate from Operational Activity."
+          id="notes"
+        >
+          <EntityNotesPanel
+            entityLabel="Subscription"
             notes={notes}
-            activities={activity}
-            composerDisabled={!canEdit}
-            addingNote={busy}
+            canAdd={canEdit}
             onAddNote={
               canEdit
                 ? async (body, visibility) => {
                     await executeAction("Note added.", () =>
                       addCrmSubscriptionNote(row.id, body, visibility),
-                    ).catch(() => {});
+                    );
                   }
                 : undefined
             }
           />
+        </DetailSection>
+
+        <DetailSection
+          title="Operational Activity"
+          description="System and staff lifecycle events — separate from Notes."
+          id="activity"
+        >
+          {activity.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No activity yet.</p>
+          ) : (
+            <ul className="space-y-2 text-sm">
+              {activity.map((entry) => (
+                <li
+                  key={entry.id}
+                  className="border-b border-border/70 pb-2 last:border-b-0 last:pb-0"
+                >
+                  <div>
+                    <span className="font-medium">{entry.kind}</span> —{" "}
+                    {entry.summary}
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {entry.actorUserId ?? "system"} ·{" "}
+                    {formatDateTime(entry.createdAt)}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </DetailSection>
 
         <DetailSection title="Related entities">

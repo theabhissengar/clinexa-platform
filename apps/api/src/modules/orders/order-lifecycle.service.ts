@@ -11,38 +11,46 @@ import type {
  * Canonical OR-08 allowed transitions (docs/10 §15.1 / docs/35).
  */
 const ALLOWED: Record<OrderStatus, OrderStatus[]> = {
-  [OrderStatus.DRAFT]: [OrderStatus.PAYMENT_PENDING, OrderStatus.CANCELLED],
+  [OrderStatus.DRAFT]: [
+    OrderStatus.PAYMENT_PENDING,
+    OrderStatus.CANCELLED,
+    OrderStatus.FAILED,
+  ],
   [OrderStatus.PAYMENT_PENDING]: [
     OrderStatus.AWAITING_CLINICAL_REVIEW,
     OrderStatus.AWAITING_FULFILLMENT,
     OrderStatus.CANCELLED,
+    OrderStatus.FAILED,
   ],
   [OrderStatus.AWAITING_CLINICAL_REVIEW]: [
     OrderStatus.CLINICAL_APPROVED,
     OrderStatus.CLINICAL_DECLINED,
     OrderStatus.CANCELLED,
+    OrderStatus.FAILED,
   ],
   [OrderStatus.CLINICAL_APPROVED]: [
     OrderStatus.AWAITING_FULFILLMENT,
     OrderStatus.CANCELLED,
+    OrderStatus.FAILED,
   ],
-  [OrderStatus.CLINICAL_DECLINED]: [
-    OrderStatus.REFUNDED,
-    OrderStatus.CANCELLED,
-  ],
+  [OrderStatus.CLINICAL_DECLINED]: [OrderStatus.CANCELLED, OrderStatus.FAILED],
   [OrderStatus.AWAITING_FULFILLMENT]: [
     OrderStatus.FULFILLED,
     OrderStatus.CANCELLED,
-    OrderStatus.REFUNDED,
+    OrderStatus.FAILED,
   ],
-  [OrderStatus.FULFILLED]: [],
+  // FULFILLED ("Shipping") only allows cancellation when Ready to ship
+  // (no shippedAt and no trackingNumber); OrdersService enforces the dispatch guard.
+  [OrderStatus.FULFILLED]: [OrderStatus.CANCELLED],
   [OrderStatus.CANCELLED]: [],
+  [OrderStatus.FAILED]: [],
   [OrderStatus.REFUNDED]: [],
 };
 
 const TERMINAL: ReadonlySet<OrderStatus> = new Set([
   OrderStatus.FULFILLED,
   OrderStatus.CANCELLED,
+  OrderStatus.FAILED,
   OrderStatus.REFUNDED,
 ]);
 
@@ -94,6 +102,7 @@ export class OrderLifecycleService {
     if (
       to === OrderStatus.CANCELLED ||
       to === OrderStatus.CLINICAL_DECLINED ||
+      to === OrderStatus.FAILED ||
       (to === OrderStatus.REFUNDED && from !== OrderStatus.FULFILLED)
     ) {
       return 'release_on_cancel_or_decline';
@@ -127,10 +136,12 @@ export class OrderLifecycleService {
       return 'capture_required';
     }
     if (
-      to === OrderStatus.REFUNDED ||
       to === OrderStatus.CLINICAL_DECLINED ||
-      (to === OrderStatus.CANCELLED && from !== OrderStatus.DRAFT)
+      (to === OrderStatus.FAILED && from !== OrderStatus.DRAFT)
     ) {
+      return 'void_authorization_only';
+    }
+    if (to === OrderStatus.CANCELLED && from !== OrderStatus.DRAFT) {
       return 'void_or_refund_required';
     }
     return null;

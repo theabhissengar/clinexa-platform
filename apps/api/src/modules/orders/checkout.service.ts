@@ -30,13 +30,27 @@ import {
 import type { CheckoutRequestDto, PayOrderDto } from './dto/checkout.dto';
 import { OrdersService } from './orders.service';
 
+export type EnsureSubscriptionForInitialOrderHook = (input: {
+  orderId: string;
+  patientUserId: string;
+  planId: string;
+  actorUserId?: string | null;
+  source: string;
+}) => Promise<{ id: string }>;
+
 @Injectable()
 export class CheckoutService {
+  private ensureSubscriptionHook?: EnsureSubscriptionForInitialOrderHook;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly orders: OrdersService,
     private readonly payments: PaymentsService,
   ) {}
+
+  setEnsureSubscriptionHook(hook: EnsureSubscriptionForInitialOrderHook): void {
+    this.ensureSubscriptionHook = hook;
+  }
 
   async checkout(
     userId: string,
@@ -45,16 +59,27 @@ export class CheckoutService {
   ): Promise<CustomerCheckoutResponse> {
     const clientKey = assertIdempotencyKey(rawIdempotencyKey);
     const paymentMethodId = dto.paymentMethodId?.trim() || null;
+    const planId = dto.planId?.trim() || null;
     const fingerprint = computeCheckoutRequestHash({
       userId,
       lines: dto.lines,
       shippingAddress: dto.shippingAddress,
       billingAddress: dto.billingAddress,
       paymentMethodId,
+      planId,
     });
     const orderKey = checkoutOrderIdempotencyKey(userId, clientKey);
     const authorizeKey = checkoutAuthorizeIdempotencyKey(userId, clientKey);
 
+    if (planId && !this.ensureSubscriptionHook) {
+      throw new BadRequestException({
+        code: ErrorCodes.SYS_UNEXPECTED,
+        message: 'Subscription checkout integration is not configured',
+      });
+    }
+
+    // Pending-Payment-first: create the PAYMENT_PENDING Order FIRST.
+    // If validation, catalog, or order creation fails, ZERO Subscription is created.
     const order = await this.orders.createOrder({
       patientUserId: userId,
       lines: dto.lines.map((l) => ({
@@ -63,7 +88,7 @@ export class CheckoutService {
       })),
       shippingAddress: dto.shippingAddress,
       billingAddress: dto.billingAddress,
-      orderType: OrderType.ONE_TIME,
+      orderType: planId ? OrderType.SUBSCRIPTION_INITIAL : OrderType.ONE_TIME,
       initialStatus: OrderStatus.PAYMENT_PENDING,
       source: 'checkout',
       actorUserId: userId,
@@ -77,6 +102,21 @@ export class CheckoutService {
         code: ErrorCodes.AUTHZ_OBJECT_SCOPE_DENIED,
         message: 'Not allowed to pay for this order',
       });
+    }
+
+    // Only AFTER the PAYMENT_PENDING Order exists, create or reuse (idempotently
+    // via DB @unique initialOrderId) the single PENDING_SETUP Subscription.
+    let subscriptionId = order.subscriptionId ?? null;
+    if (planId && this.ensureSubscriptionHook) {
+      const sub = await this.ensureSubscriptionHook({
+        orderId: order.id,
+        patientUserId: userId,
+        planId,
+        actorUserId: userId,
+        source: 'checkout',
+      });
+      subscriptionId = sub.id;
+      (order as { subscriptionId: string | null }).subscriptionId = sub.id;
     }
 
     if (order.totalCents === 0) {
@@ -95,6 +135,7 @@ export class CheckoutService {
 
     const auth = (await this.payments.authorizeForOrder({
       orderId: order.id,
+      ...(subscriptionId ? { subscriptionId } : {}),
       paymentMethodId,
       amountCents: order.totalCents,
       currency: order.currency,
@@ -183,6 +224,7 @@ export class CheckoutService {
 
     const auth = (await this.payments.authorizeForOrder({
       orderId: order.id,
+      ...(order.subscriptionId ? { subscriptionId: order.subscriptionId } : {}),
       paymentMethodId,
       amountCents: order.totalCents,
       currency: order.currency,

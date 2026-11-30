@@ -3,9 +3,22 @@
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 
+import {
+  ClinexaPage,
+  EntityDetailHeader,
+  EntityDetailLeading,
+  ErrorState,
+  FormSection,
+  PageBody,
+  PageSkeleton,
+} from "@/components/patterns";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { AdminTagsEditor } from "@/features/shared/components/admin-tags-editor";
 import {
   getAdminSubscription,
   updateAdminSubscription,
@@ -14,10 +27,8 @@ import {
   formatDateTime,
   getErrorMessage,
   parseJsonObject,
-  productStatusLabel,
 } from "@/features/subscriptions/lib/format";
 import type { SubscriptionDetail } from "@/features/subscriptions/types";
-import { AdminTagsEditor } from "@/features/shared/components/admin-tags-editor";
 
 export function GuardianSubscriptionEditPage() {
   const params = useParams<{ id: string }>();
@@ -84,6 +95,7 @@ export function GuardianSubscriptionEditPage() {
         adminTags,
         reconciliationFlags: reconciliationFlags.value,
       });
+      toast.success("Subscription updated.");
       router.push(`/guardian/subscriptions/${row.id}`);
     } catch (err) {
       setError(getErrorMessage(err, "Unable to save subscription."));
@@ -94,97 +106,120 @@ export function GuardianSubscriptionEditPage() {
 
   if (loading) {
     return (
-      <main className="px-6 py-10 text-sm text-muted-foreground">
-        Loading subscription…
-      </main>
+      <ClinexaPage width="form">
+        <PageSkeleton />
+      </ClinexaPage>
     );
   }
 
   if (!row) {
     return (
-      <main className="mx-auto max-w-2xl px-4 py-8">
-        <p className="text-sm text-destructive">
+      <ClinexaPage width="form" className="gap-6">
+        <EntityDetailLeading>
+          <Link
+            href="/guardian/subscriptions"
+            className="underline-offset-4 hover:underline"
+          >
+            ← All subscriptions
+          </Link>
+        </EntityDetailLeading>
+        <ErrorState title="Unable to load subscription">
           {error ?? "Subscription not found."}
-        </p>
-        <Link
-          href="/guardian/subscriptions"
-          className="mt-3 inline-block text-sm underline"
-        >
-          Back to subscriptions
-        </Link>
-      </main>
+        </ErrorState>
+      </ClinexaPage>
     );
   }
 
   return (
-    <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 px-4 py-8 md:px-6">
-      <div>
-        <Link
-          href={`/guardian/subscriptions/${row.id}`}
-          className="text-sm text-muted-foreground underline-offset-4 hover:underline"
-        >
-          ← {row.subscriptionNumber ?? row.id}
-        </Link>
-        <h1 className="mt-3 text-2xl font-semibold tracking-tight">
-          Edit administrative fields
-        </h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Status {productStatusLabel(row.status)} · updated{" "}
-          {formatDateTime(row.updatedAt)}. Product/customer snapshots, clinical
-          requirement, and payment execution are not editable here.
-        </p>
-      </div>
+    <ClinexaPage width="form" className="gap-6">
+      <EntityDetailHeader
+        leading={
+          <EntityDetailLeading>
+            <Link
+              href={`/guardian/subscriptions/${row.id}`}
+              className="underline-offset-4 hover:underline"
+            >
+              ← {row.subscriptionNumber ?? row.id}
+            </Link>
+          </EntityDetailLeading>
+        }
+        title="Edit administrative fields"
+        identifier={`Updated ${formatDateTime(row.updatedAt)} · Snapshots and payment execution are immutable here`}
+        status={<StatusBadge status={row.status} />}
+      />
 
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      {error ? (
+        <Alert variant="destructive" role="alert">
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      ) : null}
 
-      <form className="space-y-4" onSubmit={onSubmit}>
-        <div className="space-y-1">
-          <Label htmlFor="shippingNotes">Shipping preference notes</Label>
-          <textarea
-            id="shippingNotes"
-            className="min-h-24 w-full rounded-md border border-input bg-background p-2 text-sm"
-            value={shippingNotes}
-            onChange={(event) => setShippingNotes(event.target.value)}
-          />
-        </div>
-        <div className="space-y-1">
-          <Label htmlFor="opsFlags">Ops flags (JSON object)</Label>
-          <textarea
-            id="opsFlags"
-            className="min-h-24 w-full rounded-md border border-input bg-background p-2 font-mono text-sm"
-            value={opsFlagsText}
-            onChange={(event) => setOpsFlagsText(event.target.value)}
-          />
-        </div>
-        <AdminTagsEditor
-          key={row.id}
-          value={adminTags}
-          onChange={setAdminTags}
-        />
-        <div className="space-y-1">
-          <Label htmlFor="reconciliationFlags">
-            Reconciliation flags (JSON object)
-          </Label>
-          <textarea
-            id="reconciliationFlags"
-            className="min-h-24 w-full rounded-md border border-input bg-background p-2 font-mono text-sm"
-            value={reconciliationText}
-            onChange={(event) => setReconciliationText(event.target.value)}
-          />
-        </div>
-        <div className="flex gap-2">
-          <Button type="submit" disabled={saving}>
-            {saving ? "Saving…" : "Save"}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            render={<Link href={`/guardian/subscriptions/${row.id}`} />}
+      <PageBody dense>
+        <form className="space-y-5" onSubmit={onSubmit}>
+          <FormSection
+            title="Shipping Preferences"
+            description="Operational delivery notes attached to this subscription."
           >
-            Cancel
-          </Button>
-        </div>
-      </form>
-    </main>
+            <div className="space-y-1">
+              <Label htmlFor="shippingNotes">Shipping preference notes</Label>
+              <textarea
+                id="shippingNotes"
+                className="min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                value={shippingNotes}
+                onChange={(event) => setShippingNotes(event.target.value)}
+              />
+            </div>
+          </FormSection>
+
+          <FormSection
+            title="Guardian Flags & Tags"
+            description="Structured JSON objects for operational and reconciliation metadata."
+          >
+            <div className="space-y-4">
+              <AdminTagsEditor
+                key={row.id}
+                value={adminTags}
+                onChange={setAdminTags}
+              />
+              <div className="space-y-1">
+                <Label htmlFor="opsFlags">Ops flags (JSON object)</Label>
+                <textarea
+                  id="opsFlags"
+                  className="min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  value={opsFlagsText}
+                  onChange={(event) => setOpsFlagsText(event.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="reconciliationFlags">
+                  Reconciliation flags (JSON object)
+                </Label>
+                <textarea
+                  id="reconciliationFlags"
+                  className="min-h-24 w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  value={reconciliationText}
+                  onChange={(event) =>
+                    setReconciliationText(event.target.value)
+                  }
+                />
+              </div>
+            </div>
+          </FormSection>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="submit" loading={saving} disabled={saving}>
+              Save changes
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              render={<Link href={`/guardian/subscriptions/${row.id}`} />}
+            >
+              Cancel
+            </Button>
+          </div>
+        </form>
+      </PageBody>
+    </ClinexaPage>
   );
 }

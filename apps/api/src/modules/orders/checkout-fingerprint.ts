@@ -8,6 +8,7 @@ export type CheckoutFingerprintInput = {
   shippingAddress: OrderAddressInput;
   billingAddress: OrderAddressInput;
   paymentMethodId: string | null;
+  planId?: string | null;
 };
 
 function normStr(value: string | null | undefined): string {
@@ -49,6 +50,7 @@ export function computeCheckoutRequestHash(
         : a.variantId.localeCompare(b.variantId),
     );
 
+  const normalizedPlanId = input.planId?.trim() || null;
   const payload = {
     op: 'checkout',
     userId: input.userId.trim(),
@@ -56,6 +58,7 @@ export function computeCheckoutRequestHash(
     shippingAddress: canonicalizeAddress(input.shippingAddress),
     billingAddress: canonicalizeAddress(input.billingAddress),
     paymentMethodId: input.paymentMethodId?.trim() || null,
+    ...(normalizedPlanId ? { planId: normalizedPlanId } : {}),
   };
 
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');

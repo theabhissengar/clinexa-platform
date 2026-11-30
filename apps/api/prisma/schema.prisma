@@ -772,6 +772,7 @@ enum OrderStatus {
   AWAITING_FULFILLMENT
   FULFILLED
   CANCELLED
+  FAILED
   REFUNDED
 }
 
@@ -877,7 +878,7 @@ model Order {
   activities              OrderActivity[]
   notes                   OrderNote[]
   adjustments             OrderAdjustment[]
-  initialForSubscriptions Subscription[]               @relation("SubscriptionInitialOrder")
+  initialForSubscription Subscription?                @relation("SubscriptionInitialOrder")
   latestForSubscriptions  Subscription[]               @relation("SubscriptionLatestOrder")
   renewalAttempts         SubscriptionRenewalAttempt[]
   payments                Payment[]
@@ -1156,7 +1157,7 @@ model Subscription {
   latestPaymentId         String? @map("latest_payment_id") @db.Uuid
   paymentStatusSummary    String? @map("payment_status_summary")
 
-  initialOrderId String? @map("initial_order_id") @db.Uuid
+  initialOrderId String? @unique @map("initial_order_id") @db.Uuid
   latestOrderId  String? @map("latest_order_id") @db.Uuid
 
   clinicalRequirement SubscriptionClinicalRequirement @default(NONE) @map("clinical_requirement")
@@ -1188,7 +1189,6 @@ model Subscription {
   @@index([patientUserId, createdAt])
   @@index([status, nextRenewalAt])
   @@index([planId])
-  @@index([initialOrderId])
   @@index([latestOrderId])
   @@index([deletedAt])
   @@index([archivedAt])

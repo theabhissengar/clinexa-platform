@@ -105,7 +105,7 @@ export type CreateOrderFromSnapshotsInput = {
     phone?: string | null;
   };
   orderType: OrderType;
-  subscriptionId: string;
+  subscriptionId?: string | null;
   shippingTotalCents?: number;
   discountTotalCents?: number;
   taxTotalCents?: number;

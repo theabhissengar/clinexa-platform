@@ -1,9 +1,16 @@
 "use client";
 
-import { Inbox } from "lucide-react";
+import {
+  Copy,
+  Inbox,
+  Plus,
+  Repeat,
+  RotateCcw,
+} from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState } from "react";
+import { toast } from "sonner";
 
 import {
   AppSelect,
@@ -13,25 +20,28 @@ import {
   CollapsibleFilterFields,
   DataTable,
   DateField,
+  DEFAULT_LIST_PAGE_SIZE,
   EmptyState,
   ErrorState,
   FilterControl,
   FilterFieldsToggle,
   FilterPanel,
-  DEFAULT_LIST_PAGE_SIZE,
   LIST_PAGE_SIZE_OPTIONS,
   ListPaginationBar,
   PageBody,
+  PageHeader,
+  PageHeaderActions,
+  PageHeaderTitle,
   TableBody,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
-  filterControlCompactClassName,
-  filterFieldsRowClassName,
-  filterInlineCheckboxClassName,
   filterApplyButtonClassName,
+  filterControlCompactClassName,
+  filterInlineCheckboxClassName,
 } from "@/components/patterns";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { usePermissions } from "@/features/auth/hooks/use-permissions";
@@ -41,22 +51,36 @@ import {
   customerLabel,
   formatDateTime,
   formatMoneyCents,
-  statusLabel,
 } from "@/features/orders/lib/format";
 import type {
   OrderListItem,
   OrderStatus,
   OrderType,
 } from "@/features/orders/types";
+import { QuickStatusBar } from "@/features/shared/components/quick-status-bar";
 
-const STATUS_TABS: Array<{ key: OrderStatus | "ALL"; label: string }> = [
-  { key: "ALL", label: "All" },
+const ALL_STATUS_OPTIONS: Array<{ key: OrderStatus | "ALL"; label: string }> = [
+  { key: "ALL", label: "All statuses" },
   { key: "DRAFT", label: "Draft" },
-  { key: "PAYMENT_PENDING", label: "Payment pending" },
-  { key: "AWAITING_CLINICAL_REVIEW", label: "Clinical review" },
-  { key: "AWAITING_FULFILLMENT", label: "Awaiting fulfillment" },
-  { key: "FULFILLED", label: "Fulfilled" },
+  { key: "PAYMENT_PENDING", label: "Pending Payment" },
+  { key: "AWAITING_CLINICAL_REVIEW", label: "Medical Review" },
+  { key: "CLINICAL_APPROVED", label: "Clinical Approved" },
+  { key: "CLINICAL_DECLINED", label: "Failed (Clinical Declined)" },
+  { key: "AWAITING_FULFILLMENT", label: "Processing" },
+  { key: "FULFILLED", label: "Shipping" },
   { key: "CANCELLED", label: "Cancelled" },
+  { key: "FAILED", label: "Failed" },
+  { key: "REFUNDED", label: "Refunded" },
+];
+
+const QUICK_STATUS_KEYS: Array<{ key: OrderStatus | "ALL"; label: string }> = [
+  { key: "ALL", label: "All" },
+  { key: "PAYMENT_PENDING", label: "Pending Payment" },
+  { key: "AWAITING_CLINICAL_REVIEW", label: "Medical Review" },
+  { key: "AWAITING_FULFILLMENT", label: "Processing" },
+  { key: "FULFILLED", label: "Shipping" },
+  { key: "CANCELLED", label: "Cancelled" },
+  { key: "FAILED", label: "Failed" },
   { key: "REFUNDED", label: "Refunded" },
 ];
 
@@ -71,12 +95,12 @@ const ARCHIVED_OPTIONS: Array<{
   key: "ALL" | "ACTIVE" | "ARCHIVED";
   label: string;
 }> = [
-  { key: "ACTIVE", label: "Active" },
+  { key: "ACTIVE", label: "Active records" },
   { key: "ARCHIVED", label: "Archived" },
-  { key: "ALL", label: "All" },
+  { key: "ALL", label: "All records" },
 ];
 
-const STATUS_KEYS = new Set(STATUS_TABS.map((t) => t.key));
+const STATUS_KEYS = new Set(ALL_STATUS_OPTIONS.map((t) => t.key));
 const TYPE_KEYS = new Set(TYPE_OPTIONS.map((t) => t.key));
 const ARCHIVED_KEYS = new Set(ARCHIVED_OPTIONS.map((t) => t.key));
 const PAGE_SIZE_SET = new Set<number>(LIST_PAGE_SIZE_OPTIONS);
@@ -112,6 +136,12 @@ function parsePageSize(value: string | null): number {
   const n = Number(value ?? DEFAULT_LIST_PAGE_SIZE);
   if (PAGE_SIZE_SET.has(n)) return n;
   return DEFAULT_LIST_PAGE_SIZE;
+}
+
+function shortOrderTypeLabel(type: OrderType): string {
+  if (type === "SUBSCRIPTION_INITIAL") return "Sub initial";
+  if (type === "SUBSCRIPTION_RENEWAL") return "Renewal";
+  return "One-time";
 }
 
 export function GuardianOrdersListPage() {
@@ -207,19 +237,88 @@ export function GuardianOrdersListPage() {
     writeParams({ q: draftQ.trim() || null, page: "1" });
   }
 
+  function clearAllFilters() {
+    setDraftQ("");
+    router.push(pathname);
+  }
+
+  const advancedFilterCount =
+    (appliedType !== "ALL" ? 1 : 0) +
+    (appliedArchived !== "ACTIVE" ? 1 : 0) +
+    (appliedFrom ? 1 : 0) +
+    (appliedTo ? 1 : 0) +
+    (includeDeleted ? 1 : 0);
+
+  const hasAnyFilter =
+    Boolean(appliedQ) || appliedStatus !== "ALL" || advancedFilterCount > 0;
+
+  const quickStatusOptions = [
+    ...QUICK_STATUS_KEYS,
+    ...((statusCounts.CLINICAL_DECLINED ?? 0) > 0 ||
+    appliedStatus === "CLINICAL_DECLINED"
+      ? [{ key: "CLINICAL_DECLINED" as const, label: "Clinical Declined" }]
+      : []),
+    ...(appliedStatus === "DRAFT"
+      ? [{ key: "DRAFT" as const, label: "Draft" }]
+      : []),
+    ...(appliedStatus === "CLINICAL_APPROVED"
+      ? [{ key: "CLINICAL_APPROVED" as const, label: "Clinical Approved" }]
+      : []),
+  ].map((opt) => ({
+    key: opt.key,
+    label: opt.label,
+    count:
+      opt.key === "ALL"
+        ? statusCounts.ALL
+        : typeof statusCounts[opt.key] === "number"
+          ? statusCounts[opt.key]
+          : undefined,
+  }));
+
+  async function copyOrderNumber(orderNumber: string) {
+    try {
+      await navigator.clipboard.writeText(orderNumber);
+      toast.success(`Copied ${orderNumber}`);
+    } catch {
+      toast.error("Unable to copy order number.");
+    }
+  }
+
   return (
-    <ClinexaPage width="wide" className="gap-6">
-      <PageBody>
-        <FilterPanel>
-          <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-[minmax(0,1fr)_minmax(12rem,min(100%,28rem))_minmax(0,1fr)]">
-            <div className="order-2 flex justify-start md:order-1">
-              <FilterFieldsToggle
-                open={filtersOpen}
-                onOpenChange={setFiltersOpen}
-              />
-            </div>
+    <ClinexaPage width="wide" className="gap-5">
+      <PageHeader className="border-b-0 pb-0 sm:justify-end">
+        <PageHeaderTitle className="sr-only">Orders</PageHeaderTitle>
+        <PageHeaderActions className="w-full sm:w-auto">
+          {canCreate ? (
+            <Button
+              size="sm"
+              className="min-h-9 w-full sm:w-auto"
+              render={<Link href="/guardian/orders/new" />}
+            >
+              <Plus className="size-3.5" aria-hidden />
+              Create order
+            </Button>
+          ) : null}
+        </PageHeaderActions>
+      </PageHeader>
+
+      <PageBody dense>
+        <FilterPanel className="gap-3">
+          <QuickStatusBar
+            options={quickStatusOptions}
+            value={appliedStatus}
+            onChange={(next) =>
+              writeParams({
+                status: next === "ALL" ? null : next,
+                page: "1",
+              })
+            }
+            ariaLabel="Quick filter orders by status"
+          />
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <form
-              className="order-1 w-full min-w-0 md:order-2"
+              className="w-full min-w-0 sm:max-w-md flex-1"
               onSubmit={(event) => {
                 event.preventDefault();
                 applySearch();
@@ -232,7 +331,7 @@ export function GuardianOrdersListPage() {
                   setDraftQ("");
                   if (appliedQ) writeParams({ q: null, page: "1" });
                 }}
-                placeholder="Search orders"
+                placeholder="Order #, customer, email, tracking…"
                 className="w-full"
                 aria-label="Search orders"
               />
@@ -240,7 +339,24 @@ export function GuardianOrdersListPage() {
                 Apply
               </button>
             </form>
-            <div className="order-3 flex flex-wrap items-center justify-end gap-2">
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <FilterFieldsToggle
+                open={filtersOpen}
+                onOpenChange={setFiltersOpen}
+                activeCount={advancedFilterCount}
+              />
+              {hasAnyFilter ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={clearAllFilters}
+                >
+                  <RotateCcw className="size-3.5" aria-hidden />
+                  Clear
+                </Button>
+              ) : null}
               <Button
                 type="button"
                 size="sm"
@@ -249,17 +365,15 @@ export function GuardianOrdersListPage() {
               >
                 Apply
               </Button>
-              {canCreate ? (
-                <Button size="sm" render={<Link href="/guardian/orders/new" />}>
-                  Create order
-                </Button>
-              ) : null}
             </div>
           </div>
 
           <CollapsibleFilterFields open={filtersOpen}>
-            <div className={filterFieldsRowClassName}>
-              <FilterControl label="Status" className={filterControlCompactClassName}>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:flex xl:flex-wrap xl:items-end">
+              <FilterControl
+                label="Status"
+                className={`w-full xl:${filterControlCompactClassName}`}
+              >
                 <AppSelect
                   value={appliedStatus}
                   onValueChange={(next) =>
@@ -269,7 +383,8 @@ export function GuardianOrdersListPage() {
                     })
                   }
                   aria-label="Filter by status"
-                  options={STATUS_TABS.map((tab) => {
+                  className="w-full"
+                  options={ALL_STATUS_OPTIONS.map((tab) => {
                     const count =
                       tab.key === "ALL"
                         ? statusCounts.ALL
@@ -286,7 +401,7 @@ export function GuardianOrdersListPage() {
               </FilterControl>
               <FilterControl
                 label="Order type"
-                className={filterControlCompactClassName}
+                className={`w-full xl:${filterControlCompactClassName}`}
               >
                 <AppSelect
                   value={appliedType}
@@ -296,6 +411,8 @@ export function GuardianOrdersListPage() {
                       page: "1",
                     })
                   }
+                  aria-label="Filter by order type"
+                  className="w-full"
                   options={TYPE_OPTIONS.map((opt) => ({
                     value: opt.key,
                     label: opt.label,
@@ -303,14 +420,16 @@ export function GuardianOrdersListPage() {
                 />
               </FilterControl>
               <FilterControl
-                label="Archived"
-                className={filterControlCompactClassName}
+                label="Records"
+                className={`w-full xl:${filterControlCompactClassName}`}
               >
                 <AppSelect
                   value={appliedArchived}
                   onValueChange={(next) =>
                     writeParams({ archived: next, page: "1" })
                   }
+                  aria-label="Filter by archive status"
+                  className="w-full"
                   options={ARCHIVED_OPTIONS.map((opt) => ({
                     value: opt.key,
                     label: opt.label,
@@ -319,15 +438,13 @@ export function GuardianOrdersListPage() {
               </FilterControl>
               <FilterControl
                 label="Created from"
-                className={filterControlCompactClassName}
+                className={`w-full xl:${filterControlCompactClassName}`}
               >
                 <DateField
                   value={appliedFrom.slice(0, 10)}
                   onChange={(day) =>
                     writeParams({
-                      createdFrom: day
-                        ? new Date(day).toISOString()
-                        : null,
+                      createdFrom: day ? new Date(day).toISOString() : null,
                       page: "1",
                     })
                   }
@@ -336,7 +453,7 @@ export function GuardianOrdersListPage() {
               </FilterControl>
               <FilterControl
                 label="Created to"
-                className={filterControlCompactClassName}
+                className={`w-full xl:${filterControlCompactClassName}`}
               >
                 <DateField
                   value={appliedTo.slice(0, 10)}
@@ -378,8 +495,23 @@ export function GuardianOrdersListPage() {
             <EmptyState
               icon={<Inbox />}
               title="No orders found"
-              description="Try a different search or status filter."
-            />
+              description={
+                hasAnyFilter
+                  ? "No orders match the current search or filter criteria."
+                  : "Orders will appear here once created."
+              }
+            >
+              {hasAnyFilter ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={clearAllFilters}
+                >
+                  Clear filters
+                </Button>
+              ) : null}
+            </EmptyState>
           }
           error={
             error ? (
@@ -394,8 +526,7 @@ export function GuardianOrdersListPage() {
               pageSize={pageSize}
               onPageSizeChange={(next) =>
                 writeParams({
-                  take:
-                    next === DEFAULT_LIST_PAGE_SIZE ? null : String(next),
+                  take: next === DEFAULT_LIST_PAGE_SIZE ? null : String(next),
                   page: "1",
                 })
               }
@@ -412,60 +543,117 @@ export function GuardianOrdersListPage() {
             <TableRow>
               <TableHead>Order</TableHead>
               <TableHead>Customer</TableHead>
+              <TableHead>Order Date</TableHead>
               <TableHead>Status</TableHead>
-              <TableHead>Type</TableHead>
-              <TableHead>Total</TableHead>
-              <TableHead>Created</TableHead>
-              <TableHead>Updated</TableHead>
+              <TableHead className="pr-12! text-right">Total</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {items.map((order) => {
-              const href = `/guardian/orders/${order.id}${
-                searchParams.toString()
-                  ? `?return=${encodeURIComponent(`?${searchParams.toString()}`)}`
-                  : ""
-              }`;
+              const returnParam = searchParams.toString()
+                ? `?return=${encodeURIComponent(`?${searchParams.toString()}`)}`
+                : "";
+              const href = `/guardian/orders/${order.id}${returnParam}`;
+
               return (
-                <ClickableTableRow href={href} key={order.id} className="align-top">
-                  <TableCell>
-                    <Link
-                      href={href}
-                      className="font-semibold text-primary hover:underline"
-                    >
-                      {order.orderNumber}
-                    </Link>
-                    <div className="mt-0.5 flex flex-wrap gap-1">
-                      {order.archivedAt ? (
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-                          Archived
+                <ClickableTableRow
+                  href={href}
+                  key={order.id}
+                  className="align-top"
+                >
+                  <TableCell className="group/order">
+                    <div className="flex flex-col gap-1">
+                      <div className="flex items-center gap-1">
+                        <Link
+                          href={href}
+                          className="font-mono text-xs font-semibold text-foreground hover:text-primary hover:underline"
+                        >
+                          {order.orderNumber}
+                        </Link>
+                        <button
+                          type="button"
+                          data-row-ignore
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void copyOrderNumber(order.orderNumber);
+                          }}
+                          className="inline-flex size-5 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/order:opacity-100"
+                          aria-label={`Copy order number ${order.orderNumber}`}
+                          title="Copy order #"
+                        >
+                          <Copy className="size-3" aria-hidden />
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          {shortOrderTypeLabel(order.orderType)}
                         </span>
-                      ) : null}
-                      {order.deletedAt ? (
-                        <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-xs text-destructive">
-                          Deleted
-                        </span>
-                      ) : null}
+                        {order.subscriptionId ? (
+                          <Link
+                            href={`/guardian/subscriptions/${order.subscriptionId}`}
+                            data-row-ignore
+                            className="inline-flex items-center gap-1 rounded bg-[#efd56a]/28 px-1.5 py-0.5 text-[11px] font-medium text-[#5c4810] hover:bg-[#efd56a]/45 dark:bg-[#efd56a]/15 dark:text-[#efd56a]"
+                            title="View linked subscription"
+                          >
+                            <Repeat className="size-2.5" aria-hidden />
+                            Sub
+                          </Link>
+                        ) : null}
+                        {order.archivedAt ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                            Archived
+                          </span>
+                        ) : null}
+                        {order.deletedAt ? (
+                          <span className="rounded bg-destructive/12 px-1.5 py-0.5 text-[11px] text-destructive">
+                            Deleted
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   </TableCell>
                   <TableCell>
-                    <div>{customerLabel(order)}</div>
-                    <div className="text-xs text-muted-foreground">
+                    <div className="max-w-56 truncate font-medium text-foreground">
+                      {customerLabel(order)}
+                    </div>
+                    <div className="max-w-56 truncate text-xs text-muted-foreground">
                       {order.customerEmail ?? "—"}
                     </div>
                   </TableCell>
+                  <TableCell className="whitespace-nowrap">
+                    <div className="text-sm text-foreground">
+                      {formatDateTime(order.createdAt)}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      Upd {formatDateTime(order.updatedAt)}
+                    </div>
+                  </TableCell>
                   <TableCell>
-                    <StatusBadge status={order.status} />
+                    <div className="flex flex-col items-start gap-1">
+                      <StatusBadge status={order.status} />
+                      {order.isRxOrder || order.requiresClinicalReview ? (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {order.isRxOrder ? (
+                            <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                              Rx
+                            </Badge>
+                          ) : null}
+                          {order.requiresClinicalReview ? (
+                            <span className="text-[11px] text-muted-foreground">
+                              Clinical review
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
                   </TableCell>
-                  <TableCell>{statusLabel(order.orderType)}</TableCell>
-                  <TableCell className="tabular-nums">
-                    {formatMoneyCents(order.totalCents, order.currency)}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {formatDateTime(order.createdAt)}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">
-                    {formatDateTime(order.updatedAt)}
+                  <TableCell className="pr-12! text-right whitespace-nowrap">
+                    <div className="font-semibold text-foreground tabular-nums">
+                      {formatMoneyCents(order.totalCents, order.currency)}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground uppercase">
+                      {order.currency}
+                    </div>
                   </TableCell>
                 </ClickableTableRow>
               );

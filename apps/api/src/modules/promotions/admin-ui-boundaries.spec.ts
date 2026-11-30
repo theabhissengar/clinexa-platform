@@ -68,12 +68,19 @@ describe('Admin UI payment/promotion boundaries', () => {
     expect(form).toContain('scopeCategoryIds');
   });
 
-  it('CRM order detail links latest payment to Guardian payment detail', () => {
+  it('CRM order detail links latest payment to Guardian payment detail and mounts OrderRefundWorkspace', () => {
     const crm = readFileSync(
       join(adminRoot, 'features/orders/components/crm-order-detail-page.tsx'),
       'utf8',
     );
     expect(crm).toContain('/guardian/payments/${order.latestPaymentId}');
-    expect(crm).toContain('initiateCrmRefund');
+    expect(crm).toContain('OrderRefundWorkspace');
+
+    const refundWorkspace = readFileSync(
+      join(adminRoot, 'features/orders/components/order-refund-workspace.tsx'),
+      'utf8',
+    );
+    expect(refundWorkspace).toContain('initiateCrmRefund');
+    expect(refundWorkspace).toContain('initiateAdminRefund');
   });
 });

@@ -18,12 +18,23 @@ export interface SubscriptionSideEffectHooks {
     request: import('./subscription.types').RenewalOrderRequest,
   ): Promise<string | null>;
   /**
-   * P3-SUB-001: Orders creates SUBSCRIPTION_INITIAL DRAFT from snapshot lines.
+   * Pending-Payment-first: Orders creates SUBSCRIPTION_INITIAL in PAYMENT_PENDING
+   * from snapshot lines (optionally inside caller's Prisma transaction for atomicity).
    * Returns orderId or null.
    */
   onRequestInitialOrder?(
     request: import('./subscription.types').InitialOrderRequest,
+    tx?: import('../../../generated/prisma').Prisma.TransactionClient,
   ): Promise<string | null>;
+  /**
+   * Delegates linking an initial Order to its Subscription through OrdersService
+   * so SubscriptionsModule never writes Order rows directly.
+   */
+  onLinkOrderToSubscription?(
+    orderId: string,
+    subscriptionId: string,
+    tx?: import('../../../generated/prisma').Prisma.TransactionClient,
+  ): Promise<void>;
   /**
    * P3-SUB-001: Fail closed before subscription insert when addresses are missing
    * (reuses RenewalAddressResolver user-shipping path).

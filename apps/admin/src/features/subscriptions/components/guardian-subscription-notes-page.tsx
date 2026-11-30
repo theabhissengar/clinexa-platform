@@ -4,17 +4,26 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
-import { Button } from "@/components/ui/button";
+import {
+  ClinexaPage,
+  DetailSection,
+  EntityDetailLeading,
+  ErrorState,
+  PageBody,
+  PageHeader,
+  PageHeaderCopy,
+  PageHeaderTitle,
+  PageSkeleton,
+} from "@/components/patterns";
 import { usePermissions } from "@/features/auth/hooks/use-permissions";
 import { Permissions } from "@/features/auth/permissions";
+import { EntityNotesPanel } from "@/features/shared/components/entity-notes-panel";
+import type { NoteVisibility } from "@/features/shared/types/notes";
 import {
   addAdminSubscriptionNote,
   listAdminSubscriptionNotes,
 } from "@/features/subscriptions/api/admin-subscriptions-api";
-import {
-  formatDateTime,
-  getErrorMessage,
-} from "@/features/subscriptions/lib/format";
+import { getErrorMessage } from "@/features/subscriptions/lib/format";
 import type { SubscriptionNote } from "@/features/subscriptions/types";
 
 export function GuardianSubscriptionNotesPage() {
@@ -22,10 +31,8 @@ export function GuardianSubscriptionNotesPage() {
   const { can } = usePermissions();
   const canEdit = can(Permissions.SUB_EDIT);
   const [rows, setRows] = useState<SubscriptionNote[]>([]);
-  const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
 
   async function load() {
     const notes = await listAdminSubscriptionNotes(params.id);
@@ -53,62 +60,53 @@ export function GuardianSubscriptionNotesPage() {
     };
   }, [params.id]);
 
-  async function onSubmit(event: React.FormEvent) {
-    event.preventDefault();
-    if (!body.trim() || !canEdit) return;
-    setBusy(true);
+  async function handleAddNote(body: string, visibility: NoteVisibility) {
+    if (!canEdit) return;
     setError(null);
     try {
-      await addAdminSubscriptionNote(params.id, body.trim());
-      setBody("");
+      await addAdminSubscriptionNote(params.id, body, visibility);
       await load();
     } catch (err) {
       setError(getErrorMessage(err, "Unable to add note."));
-    } finally {
-      setBusy(false);
+      throw err;
     }
   }
 
   return (
-    <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 px-4 py-8 md:px-6">
-      <Link
-        href={`/guardian/subscriptions/${params.id}`}
-        className="text-sm text-muted-foreground underline-offset-4 hover:underline"
-      >
-        ← Subscription
-      </Link>
-      <h1 className="text-2xl font-semibold tracking-tight">Notes</h1>
-      {canEdit ? (
-        <form className="space-y-2" onSubmit={onSubmit}>
-          <textarea
-            className="min-h-24 w-full rounded-md border border-input bg-background p-2 text-sm"
-            value={body}
-            onChange={(event) => setBody(event.target.value)}
-            placeholder="Internal note"
-          />
-          <Button type="submit" size="sm" disabled={busy || !body.trim()}>
-            Add note
-          </Button>
-        </form>
-      ) : null}
-      {loading ? (
-        <p className="text-sm text-muted-foreground">Loading notes…</p>
-      ) : error ? (
-        <p className="text-sm text-destructive">{error}</p>
-      ) : rows.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No notes.</p>
-      ) : (
-        <ul className="space-y-3 text-sm">
-          {rows.map((row) => (
-            <li key={row.id} className="rounded-md border border-border p-3">
-              <div className="text-xs text-muted-foreground">
-                {formatDateTime(row.createdAt)}
-              </div>
-              <div className="mt-1 whitespace-pre-wrap">{row.body}</div>
-            </li>
-          ))}
-        </ul>
-      )}
-    </main>
+    <ClinexaPage width="form" className="gap-6">
+      <PageHeader>
+        <PageHeaderCopy>
+          <EntityDetailLeading>
+            <Link
+              href={`/guardian/subscriptions/${params.id}`}
+              className="underline-offset-4 hover:underline"
+            >
+              ← Subscription
+            </Link>
+          </EntityDetailLeading>
+          <PageHeaderTitle>Subscription Notes</PageHeaderTitle>
+        </PageHeaderCopy>
+      </PageHeader>
+
+      <PageBody>
+        {loading ? (
+          <PageSkeleton />
+        ) : error ? (
+          <ErrorState title="Unable to load notes">{error}</ErrorState>
+        ) : (
+          <DetailSection
+            title="Notes"
+            description="Private internal staff notes and customer-visible notes."
+          >
+            <EntityNotesPanel
+              entityLabel="Subscription"
+              notes={rows}
+              canAdd={canEdit}
+              onAddNote={canEdit ? handleAddNote : undefined}
+            />
+          </DetailSection>
+        )}
+      </PageBody>
+    </ClinexaPage>
   );
 }

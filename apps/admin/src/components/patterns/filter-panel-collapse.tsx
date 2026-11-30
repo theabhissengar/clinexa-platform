@@ -39,12 +39,14 @@ export function FilterPanelTop({
 type FilterFieldsToggleProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  activeCount?: number;
   className?: string;
 };
 
 export function FilterFieldsToggle({
   open,
   onOpenChange,
+  activeCount,
   className,
 }: FilterFieldsToggleProps) {
   return (
@@ -59,6 +61,14 @@ export function FilterFieldsToggle({
     >
       <ListFilter className="size-3.5" aria-hidden />
       Filters
+      {typeof activeCount === "number" && activeCount > 0 ? (
+        <span
+          className="inline-flex min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[11px] font-semibold leading-4 text-primary-foreground tabular-nums"
+          aria-label={`${activeCount} active filters`}
+        >
+          {activeCount}
+        </span>
+      ) : null}
       {open ? (
         <ChevronUp className="size-3.5" aria-hidden />
       ) : (

@@ -88,6 +88,8 @@ export const ErrorCodes = {
   ORD_CLASS_D_DENIED: 'ERR-ORD-007',
   /** Edit field not allowed for context/status. */
   ORD_EDIT_FORBIDDEN: 'ERR-ORD-008',
+  /** Cancellation forbidden after shipment dispatch; use Refund Order instead. */
+  ORD_CANCEL_AFTER_DISPATCH_FORBIDDEN: 'ERR-ORD-009',
 
   /** Subscription not cancellable in current state. */
   SUB_NOT_CANCELLABLE: 'ERR-SUB-001',

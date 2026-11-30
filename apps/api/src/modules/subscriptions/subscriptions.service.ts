@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import {
   OrderType,
   Prisma,
@@ -18,6 +18,7 @@ import {
 } from '../../../generated/prisma';
 
 import { ErrorCodes } from '../../common/constants/error-codes';
+import { enrichNotesWithAuthors } from '../../common/utils/note-author.util';
 import { isUuid } from '../../common/utils/search-query.util';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import type {
@@ -253,6 +254,207 @@ export class SubscriptionsService {
     });
   }
 
+  /**
+   * DB-unique idempotent creation of the single PENDING_SETUP Subscription for a
+   * Pending-Payment-first initial Order (`Subscription.initialOrderId @unique`).
+   * Locks the Order row when running against PostgreSQL, rejects DRAFT/FAILED/CANCELLED
+   * orders, reuses an existing Subscription on retry, links Order.subscriptionId in the
+   * same transaction, and catches P2002 races cleanly.
+   */
+  async ensurePendingSetupForInitialOrder(
+    input: {
+      orderId: string;
+      patientUserId: string;
+      planId: string;
+      actorUserId?: string | null;
+      source: string;
+      context?: 'guardian' | 'system';
+      customer?: CreateSubscriptionInput['customer'];
+      endsAt?: Date | null;
+      shippingPreferenceNotes?: string | null;
+      opaquePayment?: CreateSubscriptionInput['opaquePayment'];
+    },
+    callerTx?: Tx,
+  ) {
+    const run = async (tx: Tx) => {
+      if (typeof tx.$queryRawUnsafe === 'function') {
+        await tx.$queryRawUnsafe(
+          'SELECT id FROM orders WHERE id = $1::uuid FOR UPDATE',
+          input.orderId,
+        );
+      }
+
+      const order = await this.assertInitialOrder(
+        tx,
+        input.orderId,
+        input.patientUserId,
+      );
+
+      if (typeof tx.subscription.findUnique === 'function') {
+        const existing = await tx.subscription.findUnique({
+          where: { initialOrderId: input.orderId },
+          include: { items: true, plan: true },
+        });
+        if (existing) {
+          if (
+            order.subscriptionId !== existing.id ||
+            order.orderType !== OrderType.SUBSCRIPTION_INITIAL
+          ) {
+            await this.sideEffects.onLinkOrderToSubscription?.(
+              order.id,
+              existing.id,
+              tx,
+            );
+          }
+          return existing;
+        }
+      }
+
+      const user = await tx.user.findUnique({
+        where: { id: input.patientUserId },
+      });
+      if (
+        !user ||
+        user.deletedAt != null ||
+        user.status !== UserStatus.ACTIVE
+      ) {
+        throw new NotFoundException({
+          code: ErrorCodes.RES_NOT_FOUND,
+          message: 'Patient user not found or not eligible',
+        });
+      }
+
+      const plan = await tx.subscriptionPlan.findUnique({
+        where: { id: input.planId },
+      });
+      this.assertPlanBindable(plan);
+
+      this.schedule.assertIntervalConfig({
+        billingInterval: plan.billingInterval,
+        intervalCount: plan.intervalCount,
+        customIntervalDays: plan.customIntervalDays,
+      });
+
+      const bindings = this.snapshots.parsePlanBindings(plan.productBindings);
+      const itemSnapshots = [];
+      for (const binding of bindings) {
+        const variant = await tx.productVariant.findUnique({
+          where: { id: binding.variantId },
+          include: { product: true },
+        });
+        if (
+          !variant ||
+          variant.deletedAt != null ||
+          !variant.product ||
+          variant.product.deletedAt != null ||
+          variant.productId !== binding.productId
+        ) {
+          throw new BadRequestException({
+            code: ErrorCodes.SUB_PLAN_NOT_BINDABLE,
+            message: `Invalid product/variant binding: ${binding.variantId}`,
+          });
+        }
+
+        await this.assertLimitSubscription(tx, user.id, variant.product);
+        itemSnapshots.push(
+          this.snapshots.snapshotCatalogLine(
+            variant.product,
+            variant,
+            binding.quantity,
+          ),
+        );
+      }
+
+      const customer = this.snapshots.snapshotCustomer(user, input.customer);
+      const subscriptionNumber = await this.allocateSubscriptionNumber(tx);
+
+      const created = await tx.subscription.create({
+        data: {
+          subscriptionNumber,
+          patientUserId: user.id,
+          planId: plan.id,
+          status: SubscriptionStatus.PENDING_SETUP,
+          cycleNumber: 0,
+          ...customer,
+          paymentMethodId: input.opaquePayment?.paymentMethodId ?? null,
+          providerCustomerRef: input.opaquePayment?.providerCustomerRef ?? null,
+          providerSubscriptionRef:
+            input.opaquePayment?.providerSubscriptionRef ?? null,
+          initialOrderId: input.orderId,
+          latestOrderId: input.orderId,
+          endsAt: input.endsAt ?? null,
+          shippingPreferenceNotes: input.shippingPreferenceNotes ?? null,
+          items: {
+            create: itemSnapshots.map((snap) => ({
+              productId: snap.productId,
+              variantId: snap.variantId,
+              productName: snap.productName,
+              sku: snap.sku,
+              productType: snap.productType,
+              isRxEligible: snap.isRxEligible,
+              catalogMetadata: snap.catalogMetadata as Prisma.InputJsonValue,
+              quantity: snap.quantity,
+              unitPriceCents: snap.unitPriceCents,
+              salePriceCents: snap.salePriceCents,
+              currency: snap.currency,
+            })),
+          },
+          statusHistory: {
+            create: {
+              fromStatus: null,
+              toStatus: SubscriptionStatus.PENDING_SETUP,
+              actorUserId: input.actorUserId ?? null,
+              source: input.source,
+              reason: 'subscription_created',
+            },
+          },
+          activities: {
+            create: {
+              actorUserId: input.actorUserId ?? null,
+              kind: 'subscription_created',
+              summary: `Subscription ${subscriptionNumber} created`,
+              metadata: {
+                planId: plan.id,
+                initialOrderId: input.orderId,
+                itemCount: itemSnapshots.length,
+                context: input.context ?? 'system',
+              },
+            },
+          },
+        },
+        include: { items: true, plan: true },
+      });
+
+      await this.sideEffects.onLinkOrderToSubscription?.(
+        order.id,
+        created.id,
+        tx,
+      );
+
+      return created;
+    };
+
+    try {
+      return callerTx
+        ? await run(callerTx)
+        : await this.prisma.$transaction((tx) => run(tx));
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        const raced = await this.prisma.subscription.findUnique({
+          where: { initialOrderId: input.orderId },
+          include: { items: true, plan: true },
+        });
+        if (raced) {
+          return raced;
+        }
+      }
+      throw error;
+    }
+  }
+
   async createSubscription(input: CreateSubscriptionInput) {
     if (input.context === 'crm') {
       throw new BadRequestException({
@@ -265,7 +467,7 @@ export class SubscriptionsService {
     const shouldCreateInitialOrder =
       input.initialOrderId == null || input.initialOrderId === '';
 
-    // P3-SUB-001: fail closed on addresses before insert when auto-creating.
+    // Pre-flight address validation before any DB write when auto-creating initial order.
     if (
       shouldCreateInitialOrder &&
       this.sideEffects.onPreflightInitialOrderAddresses
@@ -275,6 +477,142 @@ export class SubscriptionsService {
       );
     }
 
+    // Pending-Payment-first atomic Guardian Admin creation:
+    // Step 1 creates the PAYMENT_PENDING SUBSCRIPTION_INITIAL Order FIRST;
+    // Step 2 creates the single PENDING_SETUP Subscription and links Order.subscriptionId
+    // inside the SAME Prisma transaction so any failure rolls back cleanly (zero orphans).
+    if (shouldCreateInitialOrder && this.sideEffects.onRequestInitialOrder) {
+      const orderIdempotencyKey = input.idempotencyKey?.trim()
+        ? `admin_sub_init:${input.patientUserId}:${input.planId}:${input.idempotencyKey.trim()}`
+        : `admin_sub_init:${randomUUID()}`;
+
+      return this.prisma.$transaction(async (tx) => {
+        const user = await tx.user.findUnique({
+          where: { id: input.patientUserId },
+        });
+        if (
+          !user ||
+          user.deletedAt != null ||
+          user.status !== UserStatus.ACTIVE
+        ) {
+          throw new NotFoundException({
+            code: ErrorCodes.RES_NOT_FOUND,
+            message: 'Patient user not found or not eligible',
+          });
+        }
+
+        const plan = await tx.subscriptionPlan.findUnique({
+          where: { id: input.planId },
+        });
+        this.assertPlanBindable(plan);
+
+        this.schedule.assertIntervalConfig({
+          billingInterval: plan.billingInterval,
+          intervalCount: plan.intervalCount,
+          customIntervalDays: plan.customIntervalDays,
+        });
+
+        const bindings = this.snapshots.parsePlanBindings(plan.productBindings);
+        const itemSnapshots = [];
+        for (const binding of bindings) {
+          const variant = await tx.productVariant.findUnique({
+            where: { id: binding.variantId },
+            include: { product: true },
+          });
+          if (
+            !variant ||
+            variant.deletedAt != null ||
+            !variant.product ||
+            variant.product.deletedAt != null ||
+            variant.productId !== binding.productId
+          ) {
+            throw new BadRequestException({
+              code: ErrorCodes.SUB_PLAN_NOT_BINDABLE,
+              message: `Invalid product/variant binding: ${binding.variantId}`,
+            });
+          }
+          await this.assertLimitSubscription(tx, user.id, variant.product);
+          itemSnapshots.push(
+            this.snapshots.snapshotCatalogLine(
+              variant.product,
+              variant,
+              binding.quantity,
+            ),
+          );
+        }
+
+        const customer = this.snapshots.snapshotCustomer(user, input.customer);
+        const orderId = await this.sideEffects.onRequestInitialOrder!(
+          {
+            subscriptionId: null,
+            patientUserId: user.id,
+            actorUserId: input.actorUserId ?? null,
+            source,
+            idempotencyKey: orderIdempotencyKey,
+            customer: {
+              firstName: customer.customerFirstName,
+              lastName: customer.customerLastName,
+              email: customer.customerEmail,
+              phone: customer.customerPhone,
+            },
+            lines: itemSnapshots.map((snap) => ({
+              productId: snap.productId,
+              variantId: snap.variantId,
+              productName: snap.productName,
+              sku: snap.sku,
+              productType: snap.productType,
+              isRxEligible: snap.isRxEligible,
+              catalogMetadata: snap.catalogMetadata,
+              quantity: snap.quantity,
+              unitPriceCents: snap.unitPriceCents,
+              salePriceCents: snap.salePriceCents,
+              currency: snap.currency,
+            })),
+          },
+          tx,
+        );
+        if (!orderId) {
+          throw new BadRequestException({
+            code: ErrorCodes.SYS_UNEXPECTED,
+            message: 'Failed to create initial Pending Payment order',
+          });
+        }
+
+        return this.ensurePendingSetupForInitialOrder(
+          {
+            orderId,
+            patientUserId: user.id,
+            planId: plan.id,
+            actorUserId: input.actorUserId ?? null,
+            source,
+            context: input.context === 'guardian' ? 'guardian' : 'system',
+            customer: input.customer,
+            endsAt: input.endsAt ?? null,
+            shippingPreferenceNotes: input.shippingPreferenceNotes ?? null,
+            opaquePayment: input.opaquePayment,
+          },
+          tx,
+        );
+      });
+    }
+
+    // Explicit initialOrderId supplied -> bind idempotently via ensurePendingSetupForInitialOrder.
+    if (input.initialOrderId) {
+      return this.ensurePendingSetupForInitialOrder({
+        orderId: input.initialOrderId,
+        patientUserId: input.patientUserId,
+        planId: input.planId,
+        actorUserId: input.actorUserId ?? null,
+        source,
+        context: input.context === 'guardian' ? 'guardian' : 'system',
+        customer: input.customer,
+        endsAt: input.endsAt ?? null,
+        shippingPreferenceNotes: input.shippingPreferenceNotes ?? null,
+        opaquePayment: input.opaquePayment,
+      });
+    }
+
+    // Fallback when sideEffects.onRequestInitialOrder is unwired (isolated unit tests).
     const created = await this.prisma.$transaction(async (tx) => {
       const user = await tx.user.findUnique({
         where: { id: input.patientUserId },
@@ -333,10 +671,6 @@ export class SubscriptionsService {
         );
       }
 
-      if (input.initialOrderId) {
-        await this.assertInitialOrder(tx, input.initialOrderId, user.id);
-      }
-
       const customer = this.snapshots.snapshotCustomer(user, input.customer);
       const subscriptionNumber = await this.allocateSubscriptionNumber(tx);
 
@@ -352,8 +686,8 @@ export class SubscriptionsService {
           providerCustomerRef: input.opaquePayment?.providerCustomerRef ?? null,
           providerSubscriptionRef:
             input.opaquePayment?.providerSubscriptionRef ?? null,
-          initialOrderId: input.initialOrderId ?? null,
-          latestOrderId: input.initialOrderId ?? null,
+          initialOrderId: null,
+          latestOrderId: null,
           endsAt: input.endsAt ?? null,
           shippingPreferenceNotes: input.shippingPreferenceNotes ?? null,
           items: {
@@ -396,53 +730,6 @@ export class SubscriptionsService {
         include: { items: true, plan: true },
       });
     });
-
-    // P3-SUB-001: when bind omitted, request SUBSCRIPTION_INITIAL DRAFT via composition.
-    if (shouldCreateInitialOrder && this.sideEffects.onRequestInitialOrder) {
-      const orderId = await this.sideEffects.onRequestInitialOrder({
-        subscriptionId: created.id,
-        patientUserId: created.patientUserId,
-        actorUserId: input.actorUserId ?? null,
-        source,
-        customer: {
-          firstName: created.customerFirstName,
-          lastName: created.customerLastName,
-          email: created.customerEmail,
-          phone: created.customerPhone,
-        },
-        lines: created.items.map((item) => ({
-          productId: item.productId,
-          variantId: item.variantId,
-          productName: item.productName,
-          sku: item.sku,
-          productType: item.productType,
-          isRxEligible: item.isRxEligible,
-          catalogMetadata: item.catalogMetadata,
-          quantity: item.quantity,
-          unitPriceCents: item.unitPriceCents,
-          salePriceCents: item.salePriceCents,
-          currency: item.currency,
-        })),
-      });
-      if (orderId) {
-        return this.prisma.subscription.update({
-          where: { id: created.id },
-          data: {
-            initialOrderId: orderId,
-            latestOrderId: orderId,
-            activities: {
-              create: {
-                actorUserId: input.actorUserId ?? null,
-                kind: 'initial_order_bound',
-                summary: `Initial order ${orderId} created and bound`,
-                metadata: { orderId, source },
-              },
-            },
-          },
-          include: { items: true, plan: true },
-        });
-      }
-    }
 
     return created;
   }
@@ -993,14 +1280,15 @@ export class SubscriptionsService {
         message: 'Note body is required',
       });
     }
-    return this.prisma.$transaction(async (tx) => {
+    const visibility = input.visibility ?? NoteVisibility.PRIVATE;
+    const note = await this.prisma.$transaction(async (tx) => {
       await this.requireActive(tx, input.subscriptionId);
-      const note = await tx.subscriptionNote.create({
+      const created = await tx.subscriptionNote.create({
         data: {
           subscriptionId: input.subscriptionId,
           authorUserId: input.authorUserId,
           body,
-          visibility: input.visibility ?? NoteVisibility.PRIVATE,
+          visibility,
         },
       });
       await tx.subscriptionActivity.create({
@@ -1008,21 +1296,27 @@ export class SubscriptionsService {
           subscriptionId: input.subscriptionId,
           actorUserId: input.authorUserId,
           kind: 'note_added',
-          summary: 'Internal note added',
-          metadata: { noteId: note.id },
+          summary:
+            visibility === NoteVisibility.USER_VISIBLE
+              ? 'User-visible note added'
+              : 'Internal note added',
+          metadata: { noteId: created.id, visibility },
         },
       });
-      return note;
+      return created;
     });
+    const [enriched] = await enrichNotesWithAuthors(this.prisma, [note]);
+    return enriched;
   }
 
   async listNotes(subscriptionId: string) {
     await this.requireExisting(this.prisma, subscriptionId);
-    return this.prisma.subscriptionNote.findMany({
+    const notes = await this.prisma.subscriptionNote.findMany({
       where: { subscriptionId },
       orderBy: { createdAt: 'desc' },
       take: 200,
     });
+    return enrichNotesWithAuthors(this.prisma, notes);
   }
 
   async listStatusHistory(subscriptionId: string) {
@@ -1458,6 +1752,17 @@ export class SubscriptionsService {
         message: 'Initial order type is not bindable to a subscription',
       });
     }
+    if (
+      order.status === OrderStatus.DRAFT ||
+      order.status === OrderStatus.FAILED ||
+      order.status === OrderStatus.CANCELLED
+    ) {
+      throw new BadRequestException({
+        code: ErrorCodes.VAL_INVALID_FORMAT,
+        message: `Initial order must reach Pending Payment before subscription creation (got ${order.status})`,
+      });
+    }
+    return order;
   }
 
   private async classDFlag(

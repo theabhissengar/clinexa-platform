@@ -70,12 +70,32 @@ describe('OrderLifecycleService', () => {
     }
   });
 
-  it('marks fulfilled/cancelled/refunded as terminal', () => {
+  it('marks fulfilled/cancelled/failed/refunded as terminal and allows guarded FULFILLED -> CANCELLED while forbidding manual REFUNDED', () => {
     expect(service.isTerminal(OrderStatus.FULFILLED)).toBe(true);
     expect(service.isTerminal(OrderStatus.CANCELLED)).toBe(true);
+    expect(service.isTerminal(OrderStatus.FAILED)).toBe(true);
     expect(service.isTerminal(OrderStatus.REFUNDED)).toBe(true);
     expect(service.isTerminal(OrderStatus.DRAFT)).toBe(false);
-    expect(service.allowedNext(OrderStatus.FULFILLED)).toEqual([]);
+    expect(service.allowedNext(OrderStatus.FULFILLED)).toEqual([
+      OrderStatus.CANCELLED,
+    ]);
+    expect(service.allowedNext(OrderStatus.FAILED)).toEqual([]);
+    // Manual REFUNDED must never appear in allowedNext for any status
+    for (const status of Object.values(OrderStatus)) {
+      expect(service.allowedNext(status)).not.toContain(OrderStatus.REFUNDED);
+    }
+    expect(
+      service.paymentHookForTransition(
+        OrderStatus.AWAITING_CLINICAL_REVIEW,
+        OrderStatus.CLINICAL_DECLINED,
+      ),
+    ).toBe('void_authorization_only');
+    expect(
+      service.paymentHookForTransition(
+        OrderStatus.PAYMENT_PENDING,
+        OrderStatus.FAILED,
+      ),
+    ).toBe('void_authorization_only');
   });
 
   it('requires capture for any transition into AWAITING_FULFILLMENT except from PAYMENT_PENDING', () => {

@@ -3,11 +3,13 @@ import { Module, OnModuleInit, forwardRef } from '@nestjs/common';
 import {
   OrderStatus,
   OrderType,
+  Prisma,
   SubscriptionStatus,
 } from '../../../generated/prisma';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { ClinicalModule } from '../clinical/clinical.module';
 import { ClinicalOutcomesService } from '../clinical/clinical-outcomes.service';
+import { CheckoutService } from '../orders/checkout.service';
 import { OrdersModule } from '../orders/orders.module';
 import { OrdersService } from '../orders/orders.service';
 import { PaymentsModule } from '../payments/payments.module';
@@ -41,6 +43,7 @@ export class CommerceIntegrationModule implements OnModuleInit {
   constructor(
     private readonly payments: PaymentsService,
     private readonly orders: OrdersService,
+    private readonly checkout: CheckoutService,
     private readonly subscriptions: SubscriptionsService,
     private readonly processor: SubscriptionsRenewalProcessor,
     private readonly addresses: RenewalAddressResolver,
@@ -50,12 +53,25 @@ export class CommerceIntegrationModule implements OnModuleInit {
   ) {}
 
   onModuleInit(): void {
+    this.checkout.setEnsureSubscriptionHook(async (input) =>
+      this.subscriptions.ensurePendingSetupForInitialOrder({
+        orderId: input.orderId,
+        patientUserId: input.patientUserId,
+        planId: input.planId,
+        actorUserId: input.actorUserId ?? null,
+        source: input.source,
+        context: 'system',
+      }),
+    );
+
     this.subscriptions.setSideEffectHooks({
       onPreflightInitialOrderAddresses: async (patientUserId) => {
         await this.addresses.resolveFromPatientUser(patientUserId);
       },
-      onRequestInitialOrder: async (request) =>
-        this.createInitialOrder(request),
+      onRequestInitialOrder: async (request, tx) =>
+        this.createInitialOrder(request, tx),
+      onLinkOrderToSubscription: async (orderId, subscriptionId, tx) =>
+        this.orders.linkOrderToSubscription(orderId, subscriptionId, tx),
       onRequestRenewalOrder: async (request) => {
         const addrs = await this.addresses.resolve(
           request.subscriptionId,
@@ -102,7 +118,10 @@ export class CommerceIntegrationModule implements OnModuleInit {
         await this.payments.handleOrderPaymentHook(event, orderId);
         // P14g: composition root owns subscription decline reaction (once).
         // Payments executes void/refund only — does not call clinical handlers.
-        if (event === 'void_or_refund_required') {
+        if (
+          event === 'void_or_refund_required' ||
+          event === 'void_authorization_only'
+        ) {
           const order = await this.prisma.order.findUnique({
             where: { id: orderId },
           });
@@ -121,6 +140,8 @@ export class CommerceIntegrationModule implements OnModuleInit {
         await this.clinical.ensureOpaqueConsultationRef(orderId);
       },
       onStatusTransition: async (ctx) => {
+        // Strict isolation: ONLY SUBSCRIPTION_INITIAL drives initial Subscription
+        // lifecycle sync. ONE_TIME and SUBSCRIPTION_RENEWAL never invoke this path.
         if (
           ctx.orderType !== OrderType.SUBSCRIPTION_INITIAL ||
           !ctx.subscriptionId
@@ -155,12 +176,34 @@ export class CommerceIntegrationModule implements OnModuleInit {
           if (
             sub &&
             sub.status !== SubscriptionStatus.CANCELLED &&
+            sub.status !== SubscriptionStatus.EXPIRED &&
+            sub.status !== SubscriptionStatus.COMPLETED &&
             sub.status !== SubscriptionStatus.MIGRATED
           ) {
             await this.subscriptions.cancel({
               subscriptionId: ctx.subscriptionId,
               source: 'system',
               reason: 'Parent initial order cancelled',
+            });
+          }
+          return;
+        }
+        if (ctx.toStatus === OrderStatus.FAILED) {
+          const sub = await this.prisma.subscription.findUnique({
+            where: { id: ctx.subscriptionId },
+          });
+          // Close never-activated initial Subscription cleanly on Failed closure;
+          // never cancel an already-ACTIVE or terminal Subscription.
+          if (
+            sub &&
+            (sub.status === SubscriptionStatus.PENDING_SETUP ||
+              (sub.status === SubscriptionStatus.PAUSED &&
+                sub.cycleNumber === 0))
+          ) {
+            await this.subscriptions.cancel({
+              subscriptionId: ctx.subscriptionId,
+              source: 'system',
+              reason: 'Parent initial order failed before activation',
             });
           }
         }
@@ -173,6 +216,18 @@ export class CommerceIntegrationModule implements OnModuleInit {
         await this.orders.recordPaymentRefs(input);
       },
       onSubscriptionPaymentSnapshot: async (input) => {
+        // Guard against historical cycle refunds overwriting a newer Subscription.latestPaymentId.
+        const currentSub = await this.prisma.subscription.findUnique({
+          where: { id: input.subscriptionId },
+          select: { latestPaymentId: true },
+        });
+        if (
+          input.paymentStatusSummary === 'refunded' &&
+          currentSub?.latestPaymentId &&
+          currentSub.latestPaymentId !== input.paymentId
+        ) {
+          return;
+        }
         await this.subscriptions.recordPaymentSnapshot({
           subscriptionId: input.subscriptionId,
           paymentStatusSummary: input.paymentStatusSummary,
@@ -220,6 +275,53 @@ export class CommerceIntegrationModule implements OnModuleInit {
             errorCode: result.errorCode,
           });
         }
+
+        // Webhook / Reconcile auto-advance & Sub-case D1/D2 crash recovery:
+        // Never runs synchronously during capturePayment (avoids re-entrant ORD_CONFLICT),
+        // never touches SUBSCRIPTION_RENEWAL (owned by SubscriptionsRenewalProcessor),
+        // and never bypasses Medical Review (AWAITING_CLINICAL_REVIEW).
+        if (input.trigger === 'webhook' || input.trigger === 'reconcile') {
+          const order = await this.prisma.order.findUnique({
+            where: { id: input.orderId },
+            select: {
+              id: true,
+              status: true,
+              orderType: true,
+              isRxOrder: true,
+              totalCents: true,
+              deletedAt: true,
+            },
+          });
+          if (
+            !order ||
+            order.deletedAt != null ||
+            order.orderType === OrderType.SUBSCRIPTION_RENEWAL
+          ) {
+            return;
+          }
+          const eligibleForProcessing =
+            (!order.isRxOrder &&
+              order.status === OrderStatus.PAYMENT_PENDING) ||
+            order.status === OrderStatus.CLINICAL_APPROVED;
+          if (!eligibleForProcessing) {
+            return;
+          }
+          const summary = await this.payments.getOrderPaymentSummary(order.id);
+          if (summary.totalCapturedCents < order.totalCents) {
+            return;
+          }
+          try {
+            await this.orders.transitionOrder({
+              orderId: order.id,
+              toStatus: OrderStatus.AWAITING_FULFILLMENT,
+              expectedStatus: order.status,
+              source: 'payment',
+              reason: `payment_captured_${input.trigger}`,
+            });
+          } catch {
+            // Concurrent transition already moved the order — safe idempotent no-op.
+          }
+        }
       },
       onRefundSucceeded: async (input) => {
         if (!input.orderId) {
@@ -230,33 +332,43 @@ export class CommerceIntegrationModule implements OnModuleInit {
           refundedTotalCents: input.refundedTotalCents,
           paymentId: input.paymentId,
           refundId: input.refundId,
+          allCapturedFullyRefunded: input.allCapturedFullyRefunded,
+          paymentStatusSummary: input.paymentStatusSummary,
         });
       },
       // P14g: do not wire onClinicalDeclineHold — composition root owns decline.
     });
   }
 
-  /** P3-SUB-001: SUBSCRIPTION_INITIAL DRAFT from snapshotted lines; no coupon. */
+  /** Pending-Payment-first: SUBSCRIPTION_INITIAL in PAYMENT_PENDING from snapshotted lines. */
   private async createInitialOrder(
     request: InitialOrderRequest,
+    tx?: Prisma.TransactionClient,
   ): Promise<string | null> {
-    const addrs = await this.addresses.resolve(
-      request.subscriptionId,
-      request.patientUserId,
+    const addrs = request.subscriptionId
+      ? await this.addresses.resolve(
+          request.subscriptionId,
+          request.patientUserId,
+        )
+      : await this.addresses.resolveFromPatientUser(request.patientUserId);
+    const order = await this.orders.createOrderFromSnapshots(
+      {
+        patientUserId: request.patientUserId,
+        subscriptionId: request.subscriptionId ?? null,
+        orderType: OrderType.SUBSCRIPTION_INITIAL,
+        lines: request.lines,
+        shippingAddress: addrs.shipping,
+        billingAddress: addrs.billing,
+        customer: request.customer,
+        initialStatus: OrderStatus.PAYMENT_PENDING,
+        idempotencyKey:
+          request.idempotencyKey ??
+          `initial:${request.subscriptionId ?? request.patientUserId}`,
+        actorUserId: request.actorUserId ?? null,
+        source: request.source,
+      },
+      tx,
     );
-    const order = await this.orders.createOrderFromSnapshots({
-      patientUserId: request.patientUserId,
-      subscriptionId: request.subscriptionId,
-      orderType: OrderType.SUBSCRIPTION_INITIAL,
-      lines: request.lines,
-      shippingAddress: addrs.shipping,
-      billingAddress: addrs.billing,
-      customer: request.customer,
-      initialStatus: OrderStatus.DRAFT,
-      idempotencyKey: `initial:${request.subscriptionId}`,
-      actorUserId: request.actorUserId ?? null,
-      source: request.source,
-    });
     return order.id;
   }
 
@@ -288,13 +400,25 @@ export class CommerceIntegrationModule implements OnModuleInit {
     const failedIds: string[] = [];
 
     for (const order of candidates) {
-      const lifecycle =
-        order.status === OrderStatus.PAYMENT_PENDING
-          ? await this.payments.getLatestPaymentLifecycleForOrder(order.id)
-          : null;
-      if (shouldSkipOpenOrderCancel(order.status, lifecycle)) {
-        skippedIds.push(order.id);
-        continue;
+      if (order.status === OrderStatus.PAYMENT_PENDING) {
+        if (typeof this.payments.getOrderPaymentSummary === 'function') {
+          const summary = await this.payments.getOrderPaymentSummary(order.id);
+          if (
+            summary.hasCapturedFunds ||
+            summary.hasPendingRefund ||
+            summary.hasAmbiguousCapture
+          ) {
+            skippedIds.push(order.id);
+            continue;
+          }
+        } else {
+          const lifecycle =
+            await this.payments.getLatestPaymentLifecycleForOrder(order.id);
+          if (shouldSkipOpenOrderCancel(order.status, lifecycle)) {
+            skippedIds.push(order.id);
+            continue;
+          }
+        }
       }
 
       try {

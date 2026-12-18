@@ -3,7 +3,7 @@ import type { SubscriptionStatus } from "../types";
 const SUBSCRIPTION_PRODUCT_STATUS_LABELS: Partial<
   Record<SubscriptionStatus, string>
 > = {
-  PENDING_SETUP: "Pending Setup",
+  PENDING_SETUP: "Pending Payment",
   PAUSED: "On Hold",
   ACTIVE: "Active",
   PAST_DUE: "Past Due",

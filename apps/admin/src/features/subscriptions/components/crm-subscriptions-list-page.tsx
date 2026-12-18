@@ -45,7 +45,7 @@ import type {
 
 const STATUS_TABS: Array<{ key: SubscriptionStatus | "ALL"; label: string }> = [
   { key: "ALL", label: "All" },
-  { key: "PENDING_SETUP", label: "Pending setup" },
+  { key: "PENDING_SETUP", label: "Pending Payment" },
   { key: "ACTIVE", label: "Active" },
   { key: "PAUSED", label: "On Hold" },
   { key: "PAST_DUE", label: "Past due" },

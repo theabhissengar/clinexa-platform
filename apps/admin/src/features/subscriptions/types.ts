@@ -123,6 +123,12 @@ export type SubscriptionNote = {
   id: string;
   subscriptionId: string;
   authorUserId: string;
+  authorName?: string | null;
+  author?: {
+    id: string;
+    displayName: string;
+    email: string;
+  } | null;
   body: string;
   visibility: NoteVisibility;
   createdAt: string;

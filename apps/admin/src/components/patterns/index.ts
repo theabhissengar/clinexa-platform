@@ -3,6 +3,7 @@ export { ClearableSearchInput } from "@/components/patterns/clearable-search-inp
 export { ClinexaPage } from "@/components/patterns/clinexa-page";
 export type { ClinexaPageWidth } from "@/components/patterns/clinexa-page";
 export { ConfirmDialog } from "@/components/patterns/confirm-dialog";
+export { ReasonConfirmDialog } from "@/components/patterns/reason-confirm-dialog";
 export { AppSelect } from "@/components/patterns/app-select";
 export type { AppSelectOption } from "@/components/patterns/app-select";
 export { DateField } from "@/components/patterns/date-field";

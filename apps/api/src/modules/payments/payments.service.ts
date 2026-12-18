@@ -39,6 +39,9 @@ import {
   type GatewayListedRefund,
   type GatewayOutcomeClass,
   type GatewayRetrieveResult,
+  type OrderPaymentRecordSummary,
+  type OrderPaymentSummary,
+  type PaymentCaptureTrigger,
   type PaymentOutcomeSummary,
   type VoidOrRefundInput,
   type WebhookEnvelope,
@@ -67,12 +70,14 @@ export type PaymentOutcomeHandlers = {
     orderId: string | null;
     subscriptionId: string | null;
     paymentId: string;
+    trigger?: PaymentCaptureTrigger;
   }): Promise<void>;
   onRefundSucceeded?(input: {
     orderId: string | null;
     paymentId: string;
     refundId: string;
     refundedTotalCents: number;
+    allCapturedFullyRefunded?: boolean;
     paymentStatusSummary: PaymentOutcomeSummary['paymentStatusSummary'];
   }): Promise<void>;
   onRenewalAuthorizationFailed?(input: {
@@ -283,6 +288,127 @@ export class PaymentsService {
       select: { lifecycleState: true },
     });
     return payment?.lifecycleState ?? null;
+  }
+
+  /**
+   * Order-wide payment aggregation across ALL Payment & Refund records for an Order.
+   * Ensures an earlier confirmed capture, pending refund, or ambiguous capture is
+   * never ignored merely because a newer payment attempt row exists.
+   */
+  async getOrderPaymentSummary(orderId: string): Promise<OrderPaymentSummary> {
+    const rows = await this.prisma.payment.findMany({
+      where: { orderId },
+      include: { refunds: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const payments: OrderPaymentRecordSummary[] = [];
+    const capturedPayments: OrderPaymentRecordSummary[] = [];
+    const ambiguousCapturePayments: OrderPaymentRecordSummary[] = [];
+    const pendingAuthorizationPayments: OrderPaymentRecordSummary[] = [];
+    const openAuthorizedPayments: OrderPaymentRecordSummary[] = [];
+    const voidedOrFailedPayments: OrderPaymentRecordSummary[] = [];
+
+    let totalCapturedCents = 0;
+    let totalRefundedCents = 0;
+    let totalReservedRefundCents = 0;
+    let totalRefundableCents = 0;
+    let hasPendingRefund = false;
+
+    for (const row of rows) {
+      const isCapturedState =
+        row.lifecycleState === PaymentLifecycleState.CAPTURED ||
+        row.lifecycleState === PaymentLifecycleState.REFUND_PENDING ||
+        row.lifecycleState === PaymentLifecycleState.REFUNDED ||
+        (row.capturedAmountCents ?? 0) > 0;
+      const refundBase = isCapturedState
+        ? (row.capturedAmountCents ?? row.amountCents)
+        : 0;
+      const refundRows = Array.isArray(row.refunds)
+        ? row.refunds
+        : typeof this.prisma.refund?.findMany === 'function'
+          ? await this.prisma.refund.findMany({ where: { paymentId: row.id } })
+          : [];
+      const reservation = computeRefundReservation(refundBase, refundRows);
+
+      const summaryRow: OrderPaymentRecordSummary = {
+        id: row.id,
+        amountCents: row.amountCents,
+        capturedAmountCents: row.capturedAmountCents,
+        refundedAmountCents: row.refundedAmountCents,
+        currency: row.currency,
+        status: row.status,
+        lifecycleState: row.lifecycleState,
+        purpose: row.purpose,
+        providerPaymentRef: row.providerPaymentRef,
+        providerCaptureRef: row.providerCaptureRef,
+        refundedCents: reservation.refundedCents,
+        reservedRefundCents: reservation.reservedRefundCents,
+        refundableCents: reservation.refundableCents,
+      };
+      payments.push(summaryRow);
+
+      if (isCapturedState) {
+        capturedPayments.push(summaryRow);
+        totalCapturedCents += refundBase;
+        totalRefundedCents += reservation.refundedCents;
+        totalReservedRefundCents += reservation.reservedRefundCents;
+        totalRefundableCents += reservation.refundableCents;
+      }
+      if (
+        row.lifecycleState === PaymentLifecycleState.REFUND_PENDING ||
+        reservation.reservedRefundCents > 0
+      ) {
+        hasPendingRefund = true;
+      }
+      if (row.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING) {
+        ambiguousCapturePayments.push(summaryRow);
+      } else if (
+        row.lifecycleState === PaymentLifecycleState.PENDING_AUTHORIZATION
+      ) {
+        pendingAuthorizationPayments.push(summaryRow);
+      } else if (
+        row.lifecycleState === PaymentLifecycleState.AUTHORIZED ||
+        row.lifecycleState === PaymentLifecycleState.CAPTURE_FAILED
+      ) {
+        openAuthorizedPayments.push(summaryRow);
+      } else if (
+        row.lifecycleState === PaymentLifecycleState.AUTHORIZATION_FAILED ||
+        row.lifecycleState === PaymentLifecycleState.VOIDED ||
+        row.lifecycleState === PaymentLifecycleState.CANCELLED
+      ) {
+        voidedOrFailedPayments.push(summaryRow);
+      }
+    }
+
+    const hasCapturedFunds = totalCapturedCents > 0;
+    const hasAmbiguousCapture = ambiguousCapturePayments.length > 0;
+    const hasPendingAuthorization = pendingAuthorizationPayments.length > 0;
+    const allCapturedFullyRefunded =
+      hasCapturedFunds &&
+      !hasAmbiguousCapture &&
+      totalReservedRefundCents === 0 &&
+      totalRefundedCents >= totalCapturedCents;
+
+    return {
+      orderId,
+      payments,
+      capturedPayments,
+      ambiguousCapturePayments,
+      pendingAuthorizationPayments,
+      openAuthorizedPayments,
+      voidedOrFailedPayments,
+      latestPayment: payments[0] ?? null,
+      totalCapturedCents,
+      totalRefundedCents,
+      totalReservedRefundCents,
+      totalRefundableCents,
+      hasCapturedFunds,
+      hasAmbiguousCapture,
+      hasPendingAuthorization,
+      hasPendingRefund,
+      allCapturedFullyRefunded,
+    };
   }
 
   async createSavedPaymentMethod(input: {
@@ -1402,6 +1528,7 @@ export class PaymentsService {
       const reconciled = await this.reconcileCapture(
         claim.payment,
         input.idempotencyKey,
+        'sync_capture',
       );
       return this.toOutcome(reconciled);
     }
@@ -1443,6 +1570,7 @@ export class PaymentsService {
             payment,
             retrieved.providerCaptureRef ?? payment.providerPaymentRef,
             retrieved.providerStatusRaw,
+            'sync_capture',
           );
           return this.toOutcome(captured);
         }
@@ -1485,6 +1613,7 @@ export class PaymentsService {
       payment,
       result.providerCaptureRef ?? null,
       result.providerStatusRaw,
+      'sync_capture',
     );
     return this.toOutcome(captured);
   }
@@ -1498,6 +1627,7 @@ export class PaymentsService {
   private async reconcileCapture(
     payment: Payment,
     idempotencyKey?: string,
+    trigger: PaymentCaptureTrigger = 'reconcile',
   ): Promise<Payment> {
     if (payment.lifecycleState !== PaymentLifecycleState.CAPTURE_PENDING) {
       return payment;
@@ -1535,6 +1665,7 @@ export class PaymentsService {
           payment.providerCaptureRef ??
           payment.providerPaymentRef,
         result.providerStatusRaw,
+        trigger,
       );
     }
     if (
@@ -1578,6 +1709,7 @@ export class PaymentsService {
           payment,
           captureResult.providerCaptureRef ?? null,
           captureResult.providerStatusRaw,
+          trigger,
         );
       }
       if (isAmbiguousOutcome(captureResult)) {
@@ -1615,6 +1747,7 @@ export class PaymentsService {
     payment: Payment,
     providerCaptureRef: string | null,
     providerStatusRaw?: string | null,
+    trigger: PaymentCaptureTrigger = 'sync_capture',
   ): Promise<Payment> {
     const res = await this.prisma.payment.updateMany({
       where: {
@@ -1670,6 +1803,7 @@ export class PaymentsService {
         orderId: captured.orderId,
         subscriptionId: captured.subscriptionId,
         paymentId: captured.id,
+        trigger,
       });
     }
     if (captured.orderId && this.handlers.onRenewalCaptureSucceeded) {
@@ -1881,54 +2015,165 @@ export class PaymentsService {
   }
 
   // ---------------------------------------------------------------------------
-  // Void / refund for order
+  // Void / refund for order (order-wide multi-payment & capture-ambiguity safe)
   // ---------------------------------------------------------------------------
 
   async voidOrRefundForOrder(input: VoidOrRefundInput): Promise<void> {
-    let payment = await this.prisma.payment.findFirst({
+    const initialPayments = await this.prisma.payment.findMany({
       where: { orderId: input.orderId },
       orderBy: { createdAt: 'desc' },
     });
-    if (!payment) {
+    if (initialPayments.length === 0) {
       return;
     }
 
-    if (payment.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING) {
-      // Capture may have landed at the provider — resolve before voiding.
-      payment = await this.reconcileCapture(payment);
+    // 1. Reconcile any CAPTURE_PENDING payments FIRST. Never void while capture
+    // outcome is still uncertain at the provider!
+    const resolvedPayments: Payment[] = [];
+    for (let payment of initialPayments) {
+      if (payment.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING) {
+        payment = await this.reconcileCapture(
+          payment,
+          canonicalCaptureIdempotencyKey(input.orderId, payment.id),
+          'sync_capture',
+        );
+      }
+      resolvedPayments.push(payment);
     }
 
-    if (payment.lifecycleState === PaymentLifecycleState.CAPTURED) {
+    const stillPendingCapture = resolvedPayments.find(
+      (p) => p.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING,
+    );
+    if (stillPendingCapture) {
+      throw new ConflictException({
+        code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
+        message:
+          'capture_outcome_ambiguous: cannot cancel, void, or refund while capture outcome is pending at provider',
+      });
+    }
+
+    // 2. Refund ALL captured/refund-pending payments with remaining refundable balance.
+    const capturedTargets = resolvedPayments.filter(
+      (p) =>
+        p.lifecycleState === PaymentLifecycleState.CAPTURED ||
+        p.lifecycleState === PaymentLifecycleState.REFUND_PENDING,
+    );
+    const multiCaptured = capturedTargets.length > 1;
+    for (const payment of capturedTargets) {
       if (!payment.providerPaymentRef || !payment.providerCaptureRef) {
         throw new BadRequestException({
           code: ErrorCodes.PAY_REFUND_INELIGIBLE,
           message: 'Captured payment missing provider refs for refund',
         });
       }
+      const key = multiCaptured
+        ? `${input.idempotencyKey}:${payment.id}`
+        : input.idempotencyKey;
       const existingRefund = await this.prisma.refund.findUnique({
-        where: { idempotencyKey: input.idempotencyKey },
+        where: { idempotencyKey: key },
       });
       if (existingRefund) {
         if (existingRefund.status === RefundStatus.PENDING) {
           await this.reconcileRefundAndNotify(existingRefund);
-          return;
+          continue;
         }
         if (existingRefund.status === RefundStatus.FAILED) {
-          await this.retryFailedVoidRefund(payment, input, existingRefund);
+          await this.retryFailedVoidRefund(
+            payment,
+            { ...input, idempotencyKey: key },
+            existingRefund,
+          );
         }
-        return;
+        continue;
       }
 
-      await this.runVoidRefundAttempt(payment, input, input.idempotencyKey);
+      const remaining = await this.refundableRemainingCents(
+        this.prisma,
+        payment,
+      );
+      if (remaining > 0) {
+        await this.runVoidRefundAttempt(payment, input, key);
+      }
+    }
+
+    // 3. Void ONLY confirmed open authorizations (AUTHORIZED / CAPTURE_FAILED).
+    // Never void CAPTURE_PENDING (blocked above).
+    const openAuthTargets = resolvedPayments.filter(
+      (p) =>
+        p.lifecycleState === PaymentLifecycleState.AUTHORIZED ||
+        p.lifecycleState === PaymentLifecycleState.CAPTURE_FAILED,
+    );
+    const multiAuth = openAuthTargets.length > 1 || capturedTargets.length > 0;
+    for (const payment of openAuthTargets) {
+      const key = multiAuth
+        ? `${input.idempotencyKey}:${payment.id}`
+        : input.idempotencyKey;
+      await this.voidAuthorization(payment, key, null);
+    }
+  }
+
+  /**
+   * Void open authorizations ONLY (used on CLINICAL_DECLINED and FAILED).
+   * Reconciles any CAPTURE_PENDING first (failing closed on ambiguity) and
+   * NEVER silently auto-refunds confirmed captured funds.
+   */
+  async voidOpenAuthorizationsForOrder(
+    input: VoidOrRefundInput,
+  ): Promise<void> {
+    const initialPayments = await this.prisma.payment.findMany({
+      where: { orderId: input.orderId },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (initialPayments.length === 0) {
       return;
     }
 
+    const resolvedPayments: Payment[] = [];
+    for (let payment of initialPayments) {
+      if (payment.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING) {
+        payment = await this.reconcileCapture(
+          payment,
+          canonicalCaptureIdempotencyKey(input.orderId, payment.id),
+          'sync_capture',
+        );
+      }
+      resolvedPayments.push(payment);
+    }
+
     if (
-      payment.lifecycleState === PaymentLifecycleState.AUTHORIZED ||
-      payment.lifecycleState === PaymentLifecycleState.CAPTURE_FAILED ||
-      payment.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING
+      resolvedPayments.some(
+        (p) => p.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING,
+      )
     ) {
-      await this.voidAuthorization(payment, input.idempotencyKey, null);
+      throw new ConflictException({
+        code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
+        message:
+          'capture_outcome_ambiguous: cannot void authorization while capture outcome is pending at provider',
+      });
+    }
+
+    const captured = resolvedPayments.find(
+      (p) =>
+        p.lifecycleState === PaymentLifecycleState.CAPTURED ||
+        p.lifecycleState === PaymentLifecycleState.REFUND_PENDING,
+    );
+    if (captured) {
+      this.logger.warn(
+        `clinical_decline_captured_refund_required orderId=${input.orderId} paymentId=${captured.id}: captured funds must be refunded via controlled refund flow`,
+      );
+    }
+
+    const openAuthTargets = resolvedPayments.filter(
+      (p) =>
+        p.lifecycleState === PaymentLifecycleState.AUTHORIZED ||
+        p.lifecycleState === PaymentLifecycleState.CAPTURE_FAILED,
+    );
+    for (const payment of openAuthTargets) {
+      const key =
+        openAuthTargets.length > 1
+          ? `${input.idempotencyKey}:${payment.id}`
+          : input.idempotencyKey;
+      await this.voidAuthorization(payment, key, null);
     }
   }
 
@@ -1971,7 +2216,7 @@ export class PaymentsService {
           refreshed.orderId,
           refreshed.id,
           summary,
-          null,
+          undefined,
         );
       }
       if (refreshed.subscriptionId) {
@@ -2195,7 +2440,10 @@ export class PaymentsService {
 
   async handleOrderPaymentHook(
     event:
-      'authorization_recorded' | 'capture_required' | 'void_or_refund_required',
+      | 'authorization_recorded'
+      | 'capture_required'
+      | 'void_or_refund_required'
+      | 'void_authorization_only',
     orderId: string,
   ): Promise<void> {
     if (event === 'authorization_recorded') {
@@ -2210,26 +2458,77 @@ export class PaymentsService {
       if (!order || order.totalCents === 0) {
         return;
       }
-      const payment = await this.findLatestForOrder(orderId);
-      if (!payment) {
-        throw new BadRequestException({
-          code: ErrorCodes.PAY_REFUND_INELIGIBLE,
-          message: 'No payment available to capture for order',
-        });
-      }
-      if (payment.lifecycleState === PaymentLifecycleState.CAPTURED) {
+
+      let summary = await this.getOrderPaymentSummary(orderId);
+      // Already fully captured (e.g. Sub-case D2 recovery after DB failure) —
+      // never initiate a second capture.
+      if (summary.totalCapturedCents >= order.totalCents) {
         return;
       }
+
+      // Ambiguous capture (e.g. Sub-case D1 crash before finalizeCaptureSuccess) —
+      // retrieve and reconcile existing provider payment first.
+      if (summary.hasAmbiguousCapture) {
+        for (const pending of summary.ambiguousCapturePayments) {
+          const row = await this.prisma.payment.findUnique({
+            where: { id: pending.id },
+          });
+          if (
+            row &&
+            row.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING
+          ) {
+            await this.reconcileCapture(
+              row,
+              canonicalCaptureIdempotencyKey(orderId, row.id),
+              'sync_capture',
+            );
+          }
+        }
+        summary = await this.getOrderPaymentSummary(orderId);
+        if (summary.totalCapturedCents >= order.totalCents) {
+          return;
+        }
+        if (summary.hasAmbiguousCapture) {
+          throw new ConflictException({
+            code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
+            message:
+              'capture_outcome_ambiguous: capture is still pending at provider; reconcile before advancing order',
+          });
+        }
+      }
+
+      const target = summary.openAuthorizedPayments[0];
+      if (!target) {
+        throw new BadRequestException({
+          code: ErrorCodes.PAY_REFUND_INELIGIBLE,
+          message: 'No authorized payment available to capture for order',
+        });
+      }
       const capture = await this.capturePayment({
-        paymentId: payment.id,
-        idempotencyKey: `capture:${orderId}:${payment.id}`,
+        paymentId: target.id,
+        idempotencyKey: canonicalCaptureIdempotencyKey(orderId, target.id),
       });
+      if (capture.lifecycleState === PaymentLifecycleState.CAPTURE_PENDING) {
+        throw new ConflictException({
+          code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
+          message:
+            'capture_outcome_ambiguous: capture outcome pending at provider',
+        });
+      }
       if (capture.lifecycleState !== PaymentLifecycleState.CAPTURED) {
         throw new BadRequestException({
           code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
           message: `Capture did not complete (lifecycle=${capture.lifecycleState})`,
         });
       }
+      return;
+    }
+    if (event === 'void_authorization_only') {
+      await this.voidOpenAuthorizationsForOrder({
+        orderId,
+        reason: 'order_void_authorization_only',
+        idempotencyKey: `void_only:${orderId}`,
+      });
       return;
     }
     if (event === 'void_or_refund_required') {
@@ -2255,10 +2554,14 @@ export class PaymentsService {
     createdTo?: string;
     skip?: number;
     take?: number;
+    excludeDeletedOrders?: boolean;
   }) {
     const skip = params.skip ?? 0;
     const take = Math.min(params.take ?? 50, 100);
     const where: Prisma.PaymentWhereInput = {};
+    if (params.excludeDeletedOrders) {
+      where.OR = [{ orderId: null }, { order: { deletedAt: null } }];
+    }
     if (params.status && params.status !== 'ALL') {
       where.status = params.status;
     }
@@ -2290,12 +2593,19 @@ export class PaymentsService {
       // UUID id equality only when q is a valid UUID — non-UUID text must not
       // hit Prisma UUID columns (DEF-P1-001 / Phase 7 Guardian search).
       const q = params.q.trim();
-      where.OR = [
+      const searchOr: Prisma.PaymentWhereInput[] = [
         ...(isUuid(q) ? [{ id: { equals: q } }] : []),
         { providerPaymentRef: { contains: q, mode: 'insensitive' } },
         { idempotencyKey: { contains: q, mode: 'insensitive' } },
         { order: { orderNumber: { contains: q, mode: 'insensitive' } } },
       ];
+      if (where.OR) {
+        const existingOr = where.OR;
+        delete where.OR;
+        where.AND = [{ OR: existingOr }, { OR: searchOr }];
+      } else {
+        where.OR = searchOr;
+      }
     }
 
     const [items, total] = await Promise.all([
@@ -2333,7 +2643,10 @@ export class PaymentsService {
     return { items, total, skip, take };
   }
 
-  async getPaymentDetail(paymentId: string) {
+  async getPaymentDetail(
+    paymentId: string,
+    options?: { excludeDeletedOrders?: boolean; redactWebhookErrors?: boolean },
+  ) {
     const payment = await this.prisma.payment.findUnique({
       where: { id: paymentId },
       include: {
@@ -2344,6 +2657,7 @@ export class PaymentsService {
             id: true,
             orderNumber: true,
             status: true,
+            deletedAt: true,
             patientUserId: true,
             customerFirstName: true,
             customerLastName: true,
@@ -2369,7 +2683,10 @@ export class PaymentsService {
         },
       },
     });
-    if (!payment) {
+    if (
+      !payment ||
+      (options?.excludeDeletedOrders && payment.order?.deletedAt)
+    ) {
       throw new NotFoundException({
         code: ErrorCodes.RES_NOT_FOUND,
         message: 'Payment not found',
@@ -2442,7 +2759,7 @@ export class PaymentsService {
         providerEventId: e.providerEventId,
         processingStatus: e.processingStatus,
         attemptCount: e.attemptCount,
-        lastError: e.lastError,
+        lastError: options?.redactWebhookErrors ? null : e.lastError,
         appliedAt: e.appliedAt,
         createdAt: e.createdAt,
       })),
@@ -2736,6 +3053,11 @@ export class PaymentsService {
       const refundedTotal = agg._sum.amountCents ?? 0;
       const fullyRefunded =
         refundedTotal >= (payment.capturedAmountCents ?? payment.amountCents);
+      const stillPending = fullyRefunded
+        ? 0
+        : await tx.refund.count({
+            where: { paymentId: payment.id, status: RefundStatus.PENDING },
+          });
       await tx.payment.update({
         where: { id: payment.id },
         data: {
@@ -2746,7 +3068,12 @@ export class PaymentsService {
                 status: PaymentStatus.REFUNDED,
                 lifecycleState: PaymentLifecycleState.REFUNDED,
               }
-            : { lifecycleState: PaymentLifecycleState.CAPTURED }),
+            : {
+                lifecycleState:
+                  stillPending === 0
+                    ? PaymentLifecycleState.CAPTURED
+                    : PaymentLifecycleState.REFUND_PENDING,
+              }),
         },
       });
       return tx.refund.findUniqueOrThrow({ where: { id: refundId } });
@@ -3019,14 +3346,34 @@ export class PaymentsService {
     const payment = await this.prisma.payment.findUnique({
       where: { id: refund.paymentId },
     });
-    if (payment?.orderId && this.handlers.onRefundSucceeded) {
-      await this.handlers.onRefundSucceeded({
-        orderId: payment.orderId,
-        paymentId: payment.id,
-        refundId: refund.id,
-        refundedTotalCents: payment.refundedAmountCents,
-        paymentStatusSummary: toSummary(payment.status),
-      });
+    if (!payment) {
+      return;
+    }
+    if (payment.orderId) {
+      const orderSummary = await this.getOrderPaymentSummary(payment.orderId);
+      const effectiveSummary: PaymentOutcomeSummary['paymentStatusSummary'] =
+        orderSummary.allCapturedFullyRefunded
+          ? 'refunded'
+          : toSummary(payment.status);
+      await this.emitOrderRefs(
+        payment.orderId,
+        payment.id,
+        effectiveSummary,
+        undefined,
+      );
+      if (this.handlers.onRefundSucceeded) {
+        await this.handlers.onRefundSucceeded({
+          orderId: payment.orderId,
+          paymentId: payment.id,
+          refundId: refund.id,
+          refundedTotalCents:
+            orderSummary.totalRefundedCents > 0
+              ? orderSummary.totalRefundedCents
+              : payment.refundedAmountCents,
+          allCapturedFullyRefunded: orderSummary.allCapturedFullyRefunded,
+          paymentStatusSummary: effectiveSummary,
+        });
+      }
     }
   }
 
@@ -3322,6 +3669,7 @@ export class PaymentsService {
   private async finalizeCaptureFromProvider(
     payment: Payment,
     result: GatewayRetrieveResult | undefined,
+    trigger: PaymentCaptureTrigger = 'webhook',
   ): Promise<Payment> {
     return this.finalizeCaptureSuccess(
       payment,
@@ -3329,6 +3677,7 @@ export class PaymentsService {
         payment.providerCaptureRef ??
         payment.providerPaymentRef,
       result?.providerStatusRaw,
+      trigger,
     );
   }
 
@@ -4079,11 +4428,20 @@ export class PaymentsService {
    */
   async reconcilePaymentById(
     paymentId: string,
+    options?: { excludeDeletedOrders?: boolean },
   ): Promise<{ outcome: string; paymentId: string }> {
     const payment = await this.prisma.payment.findUnique({
       where: { id: paymentId },
+      include: options?.excludeDeletedOrders
+        ? { order: { select: { deletedAt: true } } }
+        : undefined,
     });
-    if (!payment) {
+    if (
+      !payment ||
+      (options?.excludeDeletedOrders &&
+        (payment as Payment & { order?: { deletedAt: Date | null } | null })
+          .order?.deletedAt)
+    ) {
       return { outcome: 'not_found', paymentId };
     }
     const outcome = await this.reconcileOnePayment(payment);
@@ -4209,8 +4567,26 @@ export class PaymentsService {
     }
 
     // Terminal (or otherwise not stuck): never reopened.
+    // Sub-case D2 crash recovery: if a non-renewal payment is already CAPTURED
+    // in DB while its Order did not finish advancing, trigger idempotent
+    // post-capture recovery without issuing any second gateway call.
     if (!stuckLifecycle && pendingRefunds.length === 0) {
       await this.clearReconcileDefer(payment);
+      if (
+        payment.lifecycleState === PaymentLifecycleState.CAPTURED &&
+        payment.orderId &&
+        this.handlers.onPaymentCaptured
+      ) {
+        const renewal = await this.isRenewalOwnedPayment(payment);
+        if (!renewal.owned) {
+          await this.handlers.onPaymentCaptured({
+            orderId: payment.orderId,
+            subscriptionId: payment.subscriptionId,
+            paymentId: payment.id,
+            trigger: 'reconcile',
+          });
+        }
+      }
       return 'noop_terminal';
     }
 
@@ -4235,7 +4611,7 @@ export class PaymentsService {
           await this.recoverAuthorizeWithoutRef(payment);
         }
       } else if (before === PaymentLifecycleState.CAPTURE_PENDING) {
-        await this.reconcileCapture(payment);
+        await this.reconcileCapture(payment, undefined, 'reconcile');
       }
       for (const refund of pendingRefunds) {
         await this.reconcileRefundAndNotify(refund);
@@ -4495,7 +4871,7 @@ export class PaymentsService {
         orderId,
         paymentId,
         paymentStatusSummary,
-        paymentIntentId: paymentIntentId ?? null,
+        ...(paymentIntentId !== undefined ? { paymentIntentId } : {}),
       });
     }
   }

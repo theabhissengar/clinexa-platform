@@ -235,4 +235,42 @@ export type WebhookEnvelope = {
   data?: Record<string, unknown>;
 };
 
+export type PaymentCaptureTrigger = 'sync_capture' | 'webhook' | 'reconcile';
+
+export type OrderPaymentRecordSummary = {
+  id: string;
+  amountCents: number;
+  capturedAmountCents: number | null;
+  refundedAmountCents: number;
+  currency: string;
+  status: PaymentStatus;
+  lifecycleState: PaymentLifecycleState;
+  purpose: PaymentPurpose;
+  providerPaymentRef: string | null;
+  providerCaptureRef: string | null;
+  refundedCents: number;
+  reservedRefundCents: number;
+  refundableCents: number;
+};
+
+export type OrderPaymentSummary = {
+  orderId: string;
+  payments: OrderPaymentRecordSummary[];
+  capturedPayments: OrderPaymentRecordSummary[];
+  ambiguousCapturePayments: OrderPaymentRecordSummary[];
+  pendingAuthorizationPayments: OrderPaymentRecordSummary[];
+  openAuthorizedPayments: OrderPaymentRecordSummary[];
+  voidedOrFailedPayments: OrderPaymentRecordSummary[];
+  latestPayment: OrderPaymentRecordSummary | null;
+  totalCapturedCents: number;
+  totalRefundedCents: number;
+  totalReservedRefundCents: number;
+  totalRefundableCents: number;
+  hasCapturedFunds: boolean;
+  hasAmbiguousCapture: boolean;
+  hasPendingAuthorization: boolean;
+  hasPendingRefund: boolean;
+  allCapturedFullyRefunded: boolean;
+};
+
 export const PAYMENT_GATEWAY = Symbol('PAYMENT_GATEWAY');

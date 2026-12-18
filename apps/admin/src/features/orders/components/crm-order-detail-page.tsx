@@ -18,6 +18,7 @@ import {
   PageSkeleton,
   crossAppNavButtonClassName,
 } from "@/components/patterns";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -37,15 +38,23 @@ import {
   transitionCrmOrder,
   updateCrmOrder,
 } from "@/features/orders/api/orders-api";
+import { InlineDispatchCard } from "@/features/orders/components/inline-dispatch-card";
 import { OrderPaymentRetryPanel } from "@/features/orders/components/order-payment-retry-panel";
+import { OrderRefundWorkspace } from "@/features/orders/components/order-refund-workspace";
+import {
+  evaluateCancelConsequence,
+  type CancelConsequence,
+} from "@/features/orders/lib/cancel-consequence";
 import {
   customerLabel,
   formatDateTime,
   formatMoneyCents,
+  isOrderDispatched,
   productStatusLabel,
+  shippingSubLabel,
   statusLabel,
 } from "@/features/orders/lib/format";
-import { NotesTimeline } from "@/features/shared/components/notes-timeline";
+import { EntityNotesPanel } from "@/features/shared/components/entity-notes-panel";
 import { ModuleDetailSearch } from "@/features/shared/components/module-detail-search";
 import { RelatedEntityTree } from "@/features/shared/components/related-entity-tree";
 import type {
@@ -55,7 +64,10 @@ import type {
   OrderStatus,
   OrderStatusHistory,
 } from "@/features/orders/types";
-import { initiateCrmRefund } from "@/features/payments/api/crm-payments-api";
+import {
+  getCrmPayment,
+  listCrmPayments,
+} from "@/features/payments/api/crm-payments-api";
 
 function getErrorMessage(error: unknown, fallback: string): string {
   if (
@@ -98,6 +110,12 @@ export function CrmOrderDetailPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [cancelConsequence, setCancelConsequence] =
+    useState<CancelConsequence | null>(null);
+  const [cancelSource, setCancelSource] = useState<"header" | "transition">(
+    "header",
+  );
+  const [checkingCancel, setCheckingCancel] = useState(false);
   const [fulfillConfirmOpen, setFulfillConfirmOpen] = useState(false);
 
   const [transitionTo, setTransitionTo] = useState<OrderStatus | "">("");
@@ -106,8 +124,6 @@ export function CrmOrderDetailPage() {
   const [carrier, setCarrier] = useState("");
   const [shippingPhone, setShippingPhone] = useState("");
   const [cancelReason, setCancelReason] = useState("");
-  const [refundAmount, setRefundAmount] = useState("");
-  const [refundReason, setRefundReason] = useState("");
 
   const canEdit = can(Permissions.ORD_EDIT);
   const canCancel = can(Permissions.ORD_CANCEL);
@@ -217,15 +233,60 @@ export function CrmOrderDetailPage() {
     }
   }
 
+  async function requestCancelPreview(source: "header" | "transition") {
+    if (!order) return;
+    setCheckingCancel(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const list = await listCrmPayments({ orderId: order.id, take: 50 });
+      const details = await Promise.all(
+        list.items.map((p) => getCrmPayment(p.id)),
+      );
+      const consequence = evaluateCancelConsequence(order, details);
+      if (consequence.blocked) {
+        setError(
+          consequence.blockMessage ??
+            "This order cannot be cancelled in its current state.",
+        );
+        return;
+      }
+      setCancelSource(source);
+      setCancelConsequence(consequence);
+      setCancelConfirmOpen(true);
+    } catch (err) {
+      setError(
+        getErrorMessage(
+          err,
+          "Unable to verify payment state before cancelling.",
+        ),
+      );
+    } finally {
+      setCheckingCancel(false);
+    }
+  }
+
   async function onCancelConfirm() {
-    if (!order || !canCancel) return;
+    if (!order) return;
     setBusy(true);
     setMessage(null);
     setError(null);
     try {
-      await cancelCrmOrder(order.id, cancelReason || undefined);
-      setMessage("Order cancelled.");
-      setCancelReason("");
+      if (cancelSource === "transition") {
+        await transitionCrmOrder(order.id, {
+          toStatus: "CANCELLED",
+          reason: transitionReason.trim() || undefined,
+        });
+        setTransitionReason("");
+      } else {
+        await cancelCrmOrder(order.id, cancelReason.trim() || undefined);
+        setCancelReason("");
+      }
+      setMessage(
+        cancelConsequence?.hasCapturedFunds
+          ? "Cancellation submitted — refund initiated."
+          : "Order cancelled.",
+      );
       await load({ quiet: true });
     } catch (err) {
       setError(getErrorMessage(err, "Unable to cancel order."));
@@ -245,10 +306,10 @@ export function CrmOrderDetailPage() {
         trackingNumber: trackingNumber || undefined,
         carrier: carrier || undefined,
       });
-      setMessage("Order fulfilled.");
+      setMessage("Order moved to Shipping.");
       await load({ quiet: true });
     } catch (err) {
-      setError(getErrorMessage(err, "Unable to fulfill order."));
+      setError(getErrorMessage(err, "Unable to move order to Shipping."));
       throw err;
     } finally {
       setBusy(false);
@@ -258,6 +319,16 @@ export function CrmOrderDetailPage() {
   async function onTransition(event: React.FormEvent) {
     event.preventDefault();
     if (!order || !canEdit || !transitionTo) return;
+    if (transitionTo === "FAILED" && transitionReason.trim().length < 3) {
+      setError(
+        "Marking an order Failed requires a documented reason (at least 3 characters).",
+      );
+      return;
+    }
+    if (transitionTo === "CANCELLED") {
+      await requestCancelPreview("transition");
+      return;
+    }
     await runAction(
       () =>
         transitionCrmOrder(order.id, {
@@ -272,11 +343,16 @@ export function CrmOrderDetailPage() {
 
   async function handleAddNote(body: string, visibility: "PRIVATE" | "USER_VISIBLE") {
     if (!order || !canEdit) return;
-    await runAction(
-      () => addCrmOrderNote(order.id, body, visibility),
-      "Note added.",
-      "Unable to add note.",
-    );
+    setMessage(null);
+    setError(null);
+    try {
+      await addCrmOrderNote(order.id, body, visibility);
+      setMessage("Note added.");
+      await load({ quiet: true });
+    } catch (err) {
+      setError(getErrorMessage(err, "Unable to add note."));
+      throw err;
+    }
   }
 
   if (loading) {
@@ -323,7 +399,19 @@ export function CrmOrderDetailPage() {
         }
         title={order.orderNumber}
         identifier={`${statusLabel(order.orderType)} · ${formatDateTime(order.createdAt)}`}
-        status={<StatusBadge status={order.status} />}
+        status={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StatusBadge status={order.status} />
+            {order.status === "FULFILLED" ? (
+              <Badge variant={isOrderDispatched(order) ? "secondary" : "outline"}>
+                {shippingSubLabel(order)}
+              </Badge>
+            ) : null}
+            {order.status === "CLINICAL_DECLINED" ? (
+              <Badge variant="destructive">Clinical Declined</Badge>
+            ) : null}
+          </div>
+        }
         actions={
           <PageHeaderActions>
             <Button
@@ -354,17 +442,26 @@ export function CrmOrderDetailPage() {
                 disabled={busy}
                 onClick={() => setFulfillConfirmOpen(true)}
               >
-                Fulfill / ship
+                Move to Shipping
               </Button>
             ) : null}
-            {canCancel && order.canCancel ? (
+            {canCancel && order.canCancel && !(order.status === "FULFILLED" && isOrderDispatched(order)) ? (
               <Button
                 size="sm"
                 variant="destructive"
-                disabled={busy}
-                onClick={() => setCancelConfirmOpen(true)}
+                disabled={busy || checkingCancel}
+                onClick={() => void requestCancelPreview("header")}
               >
-                Cancel order
+                {checkingCancel ? "Checking payments…" : "Cancel order"}
+              </Button>
+            ) : null}
+            {order.status === "FULFILLED" && isOrderDispatched(order) && canRefund ? (
+              <Button
+                size="sm"
+                variant="outline"
+                render={<a href="#refunds" />}
+              >
+                Refund order
               </Button>
             ) : null}
           </PageHeaderActions>
@@ -428,7 +525,7 @@ export function CrmOrderDetailPage() {
               </div>
             </div>
           </FieldGrid>
-          {canCancel && order.canCancel ? (
+          {canCancel && order.canCancel && !(order.status === "FULFILLED" && isOrderDispatched(order)) ? (
             <div className="mt-4 space-y-2 border-t border-border pt-3">
               <Label htmlFor="cancel-reason">Cancel reason (optional)</Label>
               <Input
@@ -473,7 +570,7 @@ export function CrmOrderDetailPage() {
             <p className="text-sm text-muted-foreground">No line items.</p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[720px] text-left text-sm">
+              <table className="w-full min-w-180 text-left text-sm">
                 <thead className="border-b border-border text-muted-foreground">
                   <tr>
                     <th className="py-2 pr-2 font-medium">Product</th>
@@ -602,56 +699,6 @@ export function CrmOrderDetailPage() {
               </div>
             </div>
           </FieldGrid>
-          {canRefund && order.latestPaymentId ? (
-            <form
-              className="mt-3 grid max-w-md gap-2"
-              onSubmit={async (event) => {
-                event.preventDefault();
-                if (!order.latestPaymentId) return;
-                setBusy(true);
-                setError(null);
-                setMessage(null);
-                try {
-                  const key = `${order.latestPaymentId}:${crypto.randomUUID()}`;
-                  await initiateCrmRefund(
-                    order.latestPaymentId,
-                    {
-                      amountCents: Number(refundAmount),
-                      reason: refundReason,
-                    },
-                    key,
-                  );
-                  setMessage("Refund submitted.");
-                  setRefundReason("");
-                  await load({ quiet: true });
-                } catch (err) {
-                  setError(getErrorMessage(err, "Unable to submit refund."));
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              <Label htmlFor="crm-refund-amount">Refund amount (cents)</Label>
-              <Input
-                id="crm-refund-amount"
-                type="number"
-                min={1}
-                value={refundAmount}
-                onChange={(e) => setRefundAmount(e.target.value)}
-                required
-              />
-              <Label htmlFor="crm-refund-reason">Reason</Label>
-              <Input
-                id="crm-refund-reason"
-                value={refundReason}
-                onChange={(e) => setRefundReason(e.target.value)}
-                required
-              />
-              <Button type="submit" size="sm" disabled={busy}>
-                {busy ? "Submitting…" : "Assist refund"}
-              </Button>
-            </form>
-          ) : null}
           {order.status === "PAYMENT_PENDING" ? (
             <OrderPaymentRetryPanel
               orderId={order.id}
@@ -664,6 +711,18 @@ export function CrmOrderDetailPage() {
             />
           ) : null}
         </DetailSection>
+
+        <div id="refunds">
+          <OrderRefundWorkspace
+            mode="crm"
+            order={order}
+            canRefund={canRefund}
+            canReconcile={canEdit}
+            onRefundComplete={async () => {
+              await load({ quiet: true });
+            }}
+          />
+        </div>
 
         <DetailSection title="Clinical references">
           <FieldGrid columns={2}>
@@ -763,52 +822,97 @@ export function CrmOrderDetailPage() {
           </FieldGrid>
         </DetailSection>
 
-        {canEdit && order.allowedNextStatuses.length > 0 ? (
-          <DetailSection
-            title="Status transition"
-            actions={
-              <Button
-                type="submit"
-                form="crm-order-transition-form"
-                size="sm"
-                disabled={busy || !transitionTo}
-              >
-                Apply transition
-              </Button>
-            }
-          >
-            <form
-              id="crm-order-transition-form"
-              className="grid gap-3 sm:grid-cols-2"
-              onSubmit={onTransition}
+        {canEdit && order.allowedNextStatuses.length > 0 ? (() => {
+          const dispatched =
+            order.status === "FULFILLED" && isOrderDispatched(order);
+          const transitionOptions = order.allowedNextStatuses.filter(
+            (s) => !(dispatched && s === "CANCELLED"),
+          );
+          if (dispatched && transitionOptions.length === 0) {
+            return (
+              <DetailSection title="Status transition">
+                <p className="text-xs text-muted-foreground">
+                  This order has been dispatched. Ordinary cancellation is
+                  disabled — use the{" "}
+                  <a href="#refunds" className="text-primary underline">
+                    Refund Order
+                  </a>{" "}
+                  section to refund captured funds.
+                </p>
+              </DetailSection>
+            );
+          }
+          return (
+            <DetailSection
+              title="Status transition"
+              actions={
+                <Button
+                  type="submit"
+                  form="crm-order-transition-form"
+                  size="sm"
+                  disabled={busy || checkingCancel || !transitionTo}
+                >
+                  {transitionTo === "CANCELLED"
+                    ? "Review cancellation"
+                    : "Apply transition"}
+                </Button>
+              }
             >
-              <div className="space-y-1">
-                <Label htmlFor="transitionTo">Next status</Label>
-                <AppSelect
-                  value={transitionTo}
-                  onValueChange={(next) =>
-                    setTransitionTo(next as OrderStatus | "")
-                  }
-                  aria-label="Next status"
-                  className="w-full"
-                  options={[
-                    { value: "", label: "Select…" },
-                    ...order.allowedNextStatuses.map((status) => ({
-                      value: status,
-                      label: productStatusLabel(status),
-                    })),
-                  ]}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="transitionReason">Reason (optional)</Label>
-                <Input
-                  id="transitionReason"
-                  value={transitionReason}
-                  onChange={(event) => setTransitionReason(event.target.value)}
-                />
-              </div>
-            </form>
+              <form
+                id="crm-order-transition-form"
+                className="grid gap-3 sm:grid-cols-2"
+                onSubmit={onTransition}
+              >
+                <div className="space-y-1">
+                  <Label htmlFor="transitionTo">Next status</Label>
+                  <AppSelect
+                    value={transitionTo}
+                    onValueChange={(next) =>
+                      setTransitionTo(next as OrderStatus | "")
+                    }
+                    aria-label="Next status"
+                    className="w-full"
+                    options={[
+                      { value: "", label: "Select…" },
+                      ...transitionOptions.map((status) => ({
+                        value: status,
+                        label:
+                          status === "CLINICAL_DECLINED"
+                            ? "Failed (Clinical Declined)"
+                            : productStatusLabel(status),
+                      })),
+                    ]}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="transitionReason">
+                    {transitionTo === "FAILED"
+                      ? "Reason (required, min 3 characters)"
+                      : "Reason (optional)"}
+                  </Label>
+                  <Input
+                    id="transitionReason"
+                    value={transitionReason}
+                    onChange={(event) => setTransitionReason(event.target.value)}
+                    required={transitionTo === "FAILED"}
+                  />
+                </div>
+              </form>
+            </DetailSection>
+          );
+        })() : null}
+
+        {order.status === "FULFILLED" ? (
+          <DetailSection title="Shipping dispatch">
+            <InlineDispatchCard
+              order={order}
+              canEdit={canEdit}
+              onDispatch={async (payload) => {
+                await updateCrmOrder(order.id, payload);
+                setMessage("Order marked as dispatched.");
+                await load({ quiet: true });
+              }}
+            />
           </DetailSection>
         ) : null}
 
@@ -860,12 +964,15 @@ export function CrmOrderDetailPage() {
           </DetailSection>
         ) : null}
 
-        <DetailSection id="notes" title="Notes & activity">
-          <NotesTimeline
+        <DetailSection
+          id="notes"
+          title="Order Notes"
+          description="Private internal staff notes and customer-visible notes. Separate from Activity & History."
+        >
+          <EntityNotesPanel
+            entityLabel="Order"
             notes={notes}
-            activities={activity}
-            composerDisabled={!canEdit}
-            addingNote={busy}
+            canAdd={canEdit}
             onAddNote={canEdit ? handleAddNote : undefined}
           />
         </DetailSection>
@@ -963,9 +1070,14 @@ export function CrmOrderDetailPage() {
       <ConfirmDialog
         open={cancelConfirmOpen}
         onOpenChange={setCancelConfirmOpen}
-        title={`Cancel order ${order.orderNumber}?`}
-        description="This uses the Orders lifecycle cancel transition."
-        confirmLabel="Cancel order"
+        title={
+          cancelConsequence?.title ?? `Cancel order ${order.orderNumber}?`
+        }
+        description={
+          cancelConsequence?.description ??
+          "This uses the Orders lifecycle cancel transition."
+        }
+        confirmLabel={cancelConsequence?.confirmLabel ?? "Cancel order"}
         destructive
         loading={busy}
         onConfirm={onCancelConfirm}
@@ -973,9 +1085,9 @@ export function CrmOrderDetailPage() {
       <ConfirmDialog
         open={fulfillConfirmOpen}
         onOpenChange={setFulfillConfirmOpen}
-        title={`Mark order ${order.orderNumber} as fulfilled?`}
-        description="Inventory commit is deferred to a later phase."
-        confirmLabel="Fulfill / ship"
+        title={`Move order ${order.orderNumber} to Shipping?`}
+        description="Commits reserved inventory and marks this order ready to ship."
+        confirmLabel="Move to Shipping"
         loading={busy}
         onConfirm={onFulfillConfirm}
       />

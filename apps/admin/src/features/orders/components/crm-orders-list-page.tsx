@@ -48,11 +48,12 @@ import type {
 
 const STATUS_TABS: Array<{ key: OrderStatus | "ALL"; label: string }> = [
   { key: "ALL", label: "All" },
-  { key: "PAYMENT_PENDING", label: "Payment pending" },
-  { key: "AWAITING_CLINICAL_REVIEW", label: "Clinical review" },
-  { key: "AWAITING_FULFILLMENT", label: "Awaiting fulfillment" },
-  { key: "FULFILLED", label: "Fulfilled" },
+  { key: "PAYMENT_PENDING", label: "Pending Payment" },
+  { key: "AWAITING_CLINICAL_REVIEW", label: "Medical Review" },
+  { key: "AWAITING_FULFILLMENT", label: "Processing" },
+  { key: "FULFILLED", label: "Shipping" },
   { key: "CANCELLED", label: "Cancelled" },
+  { key: "FAILED", label: "Failed" },
   { key: "REFUNDED", label: "Refunded" },
 ];
 

@@ -1,11 +1,53 @@
 import { apiClient } from "@/services/api-client";
 
+import type {
+  PaymentDetail,
+  PaymentListResponse,
+  ReconcilePaymentResult,
+} from "../types";
 import type { SavedPaymentMethod } from "@/features/users/types";
 
 type ApiEnvelope<T> = {
   data: T;
   meta: { correlationId: string };
 };
+
+export async function listCrmPayments(params?: {
+  q?: string;
+  status?: string;
+  provider?: string;
+  orderId?: string;
+  subscriptionId?: string;
+  lifecycleState?: string;
+  purpose?: string;
+  createdFrom?: string;
+  createdTo?: string;
+  skip?: number;
+  take?: number;
+}): Promise<PaymentListResponse> {
+  const { data } = await apiClient.get<ApiEnvelope<PaymentListResponse>>(
+    "/v1/crm/payments",
+    { params },
+  );
+  return data.data;
+}
+
+export async function getCrmPayment(id: string): Promise<PaymentDetail> {
+  const { data } = await apiClient.get<ApiEnvelope<PaymentDetail>>(
+    `/v1/crm/payments/${id}`,
+  );
+  return data.data;
+}
+
+export async function reconcileCrmPayment(
+  paymentId: string,
+): Promise<ReconcilePaymentResult> {
+  const { data } = await apiClient.post<ApiEnvelope<ReconcilePaymentResult>>(
+    `/v1/crm/payments/${paymentId}/reconcile`,
+    {},
+  );
+  return data.data;
+}
 
 export async function listCrmPaymentMethods(
   userId: string,

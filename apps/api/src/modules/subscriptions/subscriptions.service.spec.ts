@@ -190,10 +190,20 @@ describe('SubscriptionsService', () => {
     expect(createArg.data.activities.create.kind).toBe('subscription_created');
   });
 
-  it('P3-SUB-001: omits initialOrderId → requests DRAFT INITIAL and binds ids', async () => {
+  it('P3-SUB-001: omits initialOrderId → creates PAYMENT_PENDING INITIAL first and binds atomically in one transaction', async () => {
     const { prisma, tx } = buildPrismaMock();
+    tx.order.findUnique.mockResolvedValue({
+      id: 'ord-new',
+      patientUserId: patient.id,
+      orderType: OrderType.SUBSCRIPTION_INITIAL,
+      status: OrderStatus.PAYMENT_PENDING,
+      subscriptionId: null,
+      deletedAt: null,
+    });
     tx.subscription.create.mockResolvedValue({
       ...created,
+      initialOrderId: 'ord-new',
+      latestOrderId: 'ord-new',
       items: [
         {
           productId: 'prod-1',
@@ -217,9 +227,11 @@ describe('SubscriptionsService', () => {
     const service = buildService(prisma);
     const onPreflight = jest.fn().mockResolvedValue(undefined);
     const onRequestInitialOrder = jest.fn().mockResolvedValue('ord-new');
+    const onLinkOrderToSubscription = jest.fn().mockResolvedValue(undefined);
     service.setSideEffectHooks({
       onPreflightInitialOrderAddresses: onPreflight,
       onRequestInitialOrder,
+      onLinkOrderToSubscription,
     });
 
     const result = await service.createSubscription({
@@ -235,14 +247,13 @@ describe('SubscriptionsService', () => {
     const initialCalls = onRequestInitialOrder.mock.calls as Array<
       [
         {
-          subscriptionId: string;
+          subscriptionId?: string | null;
           patientUserId: string;
           lines: Array<{ productId: string; salePriceCents: number }>;
         },
       ]
     >;
     const initialRequest = initialCalls[0][0];
-    expect(initialRequest.subscriptionId).toBe('sub-1');
     expect(initialRequest.patientUserId).toBe(patient.id);
     expect(initialRequest.lines[0]).toMatchObject({
       productId: 'prod-1',
@@ -250,17 +261,11 @@ describe('SubscriptionsService', () => {
     });
     expect(result.initialOrderId).toBe('ord-new');
     expect(result.latestOrderId).toBe('ord-new');
-    const updateCalls = prisma.subscription.update.mock.calls as Array<
-      [
-        {
-          where: { id: string };
-          data: { initialOrderId: string; latestOrderId: string };
-        },
-      ]
-    >;
-    expect(updateCalls[0][0].where.id).toBe('sub-1');
-    expect(updateCalls[0][0].data.initialOrderId).toBe('ord-new');
-    expect(updateCalls[0][0].data.latestOrderId).toBe('ord-new');
+    expect(onLinkOrderToSubscription).toHaveBeenCalledWith(
+      'ord-new',
+      'sub-1',
+      tx,
+    );
   });
 
   it('P3-SUB-001: provided initialOrderId binds without creating an order', async () => {

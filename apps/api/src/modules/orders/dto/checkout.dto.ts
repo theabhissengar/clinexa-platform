@@ -101,6 +101,12 @@ export class CheckoutRequestDto {
   @IsOptional()
   @IsUUID()
   paymentMethodId?: string;
+
+  /** Optional published SubscriptionPlan ID for Pending-Payment-first initial subscription checkout. */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  planId?: string;
 }
 
 export class PayOrderDto {

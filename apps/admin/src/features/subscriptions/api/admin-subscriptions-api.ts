@@ -51,10 +51,14 @@ export async function getAdminSubscription(
 
 export async function createAdminSubscription(
   payload: CreateAdminSubscriptionPayload,
+  idempotencyKey?: string,
 ): Promise<SubscriptionDetail> {
   const { data } = await apiClient.post<ApiEnvelope<SubscriptionDetail>>(
     "/v1/admin/subscriptions",
     payload,
+    idempotencyKey
+      ? { headers: { "Idempotency-Key": idempotencyKey } }
+      : undefined,
   );
   return data.data;
 }

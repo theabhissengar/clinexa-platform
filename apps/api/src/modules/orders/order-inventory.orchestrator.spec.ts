@@ -113,7 +113,7 @@ describe('OrderInventoryOrchestrator', () => {
     expect(reservations.commit).toHaveBeenCalledWith('res-1', 'ops', tx);
   });
 
-  it('restock_on_post_fulfill_refund restocks COMMITTED reservation', async () => {
+  it('restock_on_post_fulfill_refund NEVER auto-restocks COMMITTED reservation (refunds do not restock)', async () => {
     const { orch, reservations, restock, tx } = build();
     reservations.findByOrderId.mockResolvedValue({
       id: 'res-1',
@@ -125,12 +125,69 @@ describe('OrderInventoryOrchestrator', () => {
       'ops',
       tx as never,
     );
+    expect(restock.restockCommittedReservation).not.toHaveBeenCalled();
+  });
+
+  it('release_on_cancel_or_decline restocks COMMITTED reservation ONCE for non-dispatched non-Rx FULFILLED → CANCELLED', async () => {
+    const { orch, reservations, restock, tx } = build();
+    tx.order.findUnique.mockResolvedValue({
+      status: OrderStatus.CANCELLED,
+      isRxOrder: false,
+      shippedAt: null,
+      trackingNumber: null,
+    });
+    reservations.findByOrderId.mockResolvedValue({
+      id: 'res-1',
+      status: ReservationStatus.COMMITTED,
+    });
+    await orch.applyTransitionIntent(
+      'release_on_cancel_or_decline',
+      'ord-1',
+      'ops',
+      tx as never,
+    );
     expect(restock.restockCommittedReservation).toHaveBeenCalledWith(
       'ord-1',
       'res-1',
       'ops',
       tx,
     );
+  });
+
+  it('release_on_cancel_or_decline NEVER auto-restocks dispatched or Rx orders', async () => {
+    const { orch, reservations, restock, tx } = build();
+    reservations.findByOrderId.mockResolvedValue({
+      id: 'res-1',
+      status: ReservationStatus.COMMITTED,
+    });
+
+    // Dispatched non-Rx
+    tx.order.findUnique.mockResolvedValueOnce({
+      isRxOrder: false,
+      shippedAt: new Date(),
+      trackingNumber: '1Z999',
+    });
+    await orch.applyTransitionIntent(
+      'release_on_cancel_or_decline',
+      'ord-1',
+      'ops',
+      tx as never,
+    );
+    expect(restock.restockCommittedReservation).not.toHaveBeenCalled();
+
+    // Non-dispatched Rx
+    tx.order.findUnique.mockResolvedValueOnce({
+      isRxOrder: true,
+      shippedAt: null,
+      trackingNumber: null,
+    });
+    await orch.applyTransitionIntent(
+      'release_on_cancel_or_decline',
+      'ord-1',
+      'ops',
+      tx as never,
+    );
+    expect(restock.restockCommittedReservation).not.toHaveBeenCalled();
   });
 
   it('override never reserves; commits only when PENDING → FULFILLED', async () => {
@@ -165,8 +222,13 @@ describe('OrderInventoryOrchestrator', () => {
     expect(restock.restockCommittedReservation).not.toHaveBeenCalled();
   });
 
-  it('override does not Release after COMMITTED (FULFILLED → CANCELLED)', async () => {
-    const { orch, reservations, tx } = build();
+  it('override does not Release after COMMITTED (FULFILLED → CANCELLED) and only restocks non-dispatched non-Rx', async () => {
+    const { orch, reservations, restock, tx } = build();
+    tx.order.findUnique.mockResolvedValue({
+      isRxOrder: false,
+      shippedAt: null,
+      trackingNumber: null,
+    });
     reservations.findByOrderId.mockResolvedValue({
       id: 'res-1',
       status: ReservationStatus.COMMITTED,
@@ -179,9 +241,15 @@ describe('OrderInventoryOrchestrator', () => {
       tx as never,
     );
     expect(reservations.release).not.toHaveBeenCalled();
+    expect(restock.restockCommittedReservation).toHaveBeenCalledWith(
+      'ord-1',
+      'res-1',
+      'admin',
+      tx,
+    );
   });
 
-  it('override FULFILLED → REFUNDED restocks COMMITTED', async () => {
+  it('override FULFILLED → REFUNDED NEVER auto-restocks COMMITTED', async () => {
     const { orch, reservations, restock, tx } = build();
     reservations.findByOrderId.mockResolvedValue({
       id: 'res-1',
@@ -194,6 +262,6 @@ describe('OrderInventoryOrchestrator', () => {
       'admin',
       tx as never,
     );
-    expect(restock.restockCommittedReservation).toHaveBeenCalled();
+    expect(restock.restockCommittedReservation).not.toHaveBeenCalled();
   });
 });

@@ -53,19 +53,19 @@ type StatusEntry = {
 };
 
 const STATUS_REGISTRY: Record<string, StatusEntry> = {
-  // Orders — labels from features/orders/lib/format.ts productStatusLabel
+  // Orders — unified Guardian & CRM user-facing labels
   DRAFT: { tone: "neutral", label: "Draft" },
   PAYMENT_PENDING: { tone: "neutral", label: "Pending Payment" },
   AWAITING_CLINICAL_REVIEW: { tone: "warning", label: "Medical Review" },
   CLINICAL_APPROVED: { tone: "positive", label: "Clinical Approved" },
-  CLINICAL_DECLINED: { tone: "destructive", label: "Clinical Declined" },
+  CLINICAL_DECLINED: { tone: "destructive", label: "Failed" },
   AWAITING_FULFILLMENT: { tone: "positive", label: "Processing" },
-  FULFILLED: { tone: "info", label: "Shipped" },
+  FULFILLED: { tone: "info", label: "Shipping" },
   CANCELLED: { tone: "destructive", label: "Cancelled" },
   REFUNDED: { tone: "admin", label: "Refunded" },
 
-  // Subscriptions — labels from features/subscriptions/lib/format.ts
-  PENDING_SETUP: { tone: "neutral", label: "Pending Setup" },
+  // Subscriptions — unified Guardian & CRM user-facing labels
+  PENDING_SETUP: { tone: "neutral", label: "Pending Payment" },
   ACTIVE: { tone: "positive", label: "Active" },
   PAUSED: { tone: "warning", label: "On Hold" },
   PAST_DUE: { tone: "neutral", label: "Past Due" },
@@ -76,9 +76,13 @@ const STATUS_REGISTRY: Record<string, StatusEntry> = {
   REASSESSMENT_REQUIRED: { tone: "warning", label: "Reassessment Required" },
   DECLINED_HOLD: { tone: "hold", label: "Declined Hold" },
 
-  // Payments
+  // Payments & renewal attempts
   PENDING: { tone: "warning", label: "Pending" },
+  PROCESSING: { tone: "info", label: "Processing" },
+  SUCCEEDED: { tone: "positive", label: "Succeeded" },
+  SKIPPED: { tone: "neutral", label: "Skipped" },
   AUTHORIZED_OR_CAPTURED: { tone: "positive", label: "Authorized or Captured" },
+  AUTHORIZED_CAPTURED: { tone: "positive", label: "Authorized & Captured" },
   FAILED: { tone: "destructive", label: "Failed" },
   INITIATED: { tone: "warning", label: "Initiated" },
   PENDING_AUTHORIZATION: { tone: "warning", label: "Pending Authorization" },
@@ -123,7 +127,7 @@ function unknownLabel(status: string): string {
 
 export function resolveStatusSemantics(status: string): StatusSemantics {
   const value = status.trim();
-  const entry = STATUS_REGISTRY[value];
+  const entry = STATUS_REGISTRY[value] ?? STATUS_REGISTRY[value.toUpperCase()];
   if (entry) {
     return {
       value,

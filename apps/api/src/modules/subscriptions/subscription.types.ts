@@ -31,6 +31,8 @@ export type CreateSubscriptionInput = {
   };
   /** Optional existing SUBSCRIPTION_INITIAL order to bind. */
   initialOrderId?: string | null;
+  /** Optional Idempotency-Key for Guardian admin creation retry safety. */
+  idempotencyKey?: string | null;
   endsAt?: Date | null;
   shippingPreferenceNotes?: string | null;
   opaquePayment?: {
@@ -217,12 +219,13 @@ export type RenewalOrderRequest = {
   }>;
 };
 
-/** P3-SUB-001: Guardian/system create without initialOrderId. */
+/** P3-SUB-001: Guardian/system create without initialOrderId (Pending-Payment-first). */
 export type InitialOrderRequest = {
-  subscriptionId: string;
+  subscriptionId?: string | null;
   patientUserId: string;
   actorUserId?: string | null;
   source: string;
+  idempotencyKey?: string | null;
   customer?: {
     firstName?: string | null;
     lastName?: string | null;

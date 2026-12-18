@@ -3,6 +3,7 @@ import {
   ConflictException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
   forwardRef,
@@ -24,6 +25,7 @@ import {
 } from '../../../generated/prisma';
 
 import { ErrorCodes } from '../../common/constants/error-codes';
+import { enrichNotesWithAuthors } from '../../common/utils/note-author.util';
 import { isUuid } from '../../common/utils/search-query.util';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { assertSupportedCurrency } from '../payments/money';
@@ -56,6 +58,7 @@ type Tx = Prisma.TransactionClient;
 
 @Injectable()
 export class OrdersService {
+  private readonly logger = new Logger(OrdersService.name);
   private sideEffects: OrderSideEffectHooks = NOOP_ORDER_SIDE_EFFECTS;
 
   constructor(
@@ -185,11 +188,12 @@ export class OrdersService {
 
   async listNotes(orderId: string) {
     await this.requireActiveOrder(this.prisma, orderId);
-    return this.prisma.orderNote.findMany({
+    const notes = await this.prisma.orderNote.findMany({
       where: { orderId },
       orderBy: { createdAt: 'desc' },
       take: 200,
     });
+    return enrichNotesWithAuthors(this.prisma, notes);
   }
 
   async listStatusHistory(orderId: string) {
@@ -670,7 +674,10 @@ export class OrdersService {
    * Create order from immutable snapshot lines (subscription renewal).
    * Does not re-price from live catalog. Honors idempotencyKey replay.
    */
-  async createOrderFromSnapshots(input: CreateOrderFromSnapshotsInput) {
+  async createOrderFromSnapshots(
+    input: CreateOrderFromSnapshotsInput,
+    callerTx?: Tx,
+  ) {
     if (!input.lines?.length) {
       throw new BadRequestException({
         code: ErrorCodes.ORD_INVALID_ITEM,
@@ -684,7 +691,8 @@ export class OrdersService {
       });
     }
 
-    const existing = await this.prisma.order.findUnique({
+    const db = callerTx ?? this.prisma;
+    const existing = await db.order.findUnique({
       where: { idempotencyKey: input.idempotencyKey },
       include: {
         items: true,
@@ -694,8 +702,11 @@ export class OrdersService {
       },
     });
     if (existing) {
+      const subMatches =
+        input.subscriptionId == null ||
+        existing.subscriptionId === input.subscriptionId;
       if (
-        existing.subscriptionId !== input.subscriptionId ||
+        !subMatches ||
         existing.patientUserId !== input.patientUserId ||
         existing.orderType !== input.orderType
       ) {
@@ -718,7 +729,7 @@ export class OrdersService {
       });
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const runInTx = async (tx: Tx) => {
       const raced = await tx.order.findUnique({
         where: { idempotencyKey: input.idempotencyKey },
         include: {
@@ -824,7 +835,7 @@ export class OrdersService {
             patientUserId: user.id,
             status: initialStatus,
             orderType: input.orderType,
-            subscriptionId: input.subscriptionId,
+            subscriptionId: input.subscriptionId ?? null,
             idempotencyKey: input.idempotencyKey,
             ...customer,
             currency: input.currency ?? input.lines[0]?.currency ?? 'USD',
@@ -858,7 +869,10 @@ export class OrdersService {
                 toStatus: initialStatus,
                 actorUserId: input.actorUserId ?? null,
                 source,
-                reason: 'renewal_order_created',
+                reason:
+                  input.orderType === OrderType.SUBSCRIPTION_INITIAL
+                    ? 'initial_order_created'
+                    : 'renewal_order_created',
               },
             },
             activities: {
@@ -901,6 +915,25 @@ export class OrdersService {
         }
         throw error;
       }
+    };
+
+    return callerTx
+      ? runInTx(callerTx)
+      : this.prisma.$transaction((tx) => runInTx(tx));
+  }
+
+  async linkOrderToSubscription(
+    orderId: string,
+    subscriptionId: string,
+    callerTx?: Tx,
+  ): Promise<void> {
+    const client = callerTx ?? this.prisma;
+    await client.order.update({
+      where: { id: orderId },
+      data: {
+        subscriptionId,
+        orderType: OrderType.SUBSCRIPTION_INITIAL,
+      },
     });
   }
 
@@ -925,12 +958,16 @@ export class OrdersService {
   /**
    * Idempotent order refund total + activity ensure.
    * Actor comes from Refund.actorUserId (async-safe); never from HTTP/worker identity.
+   * Automatically transitions Order.status -> REFUNDED ONLY when all captured
+   * refundable funds across all Order payments are confirmed refunded.
    */
   async recordRefundedTotal(input: {
     orderId: string;
     refundedTotalCents: number;
     paymentId: string;
     refundId: string;
+    allCapturedFullyRefunded?: boolean;
+    paymentStatusSummary?: string;
   }) {
     const refund = await this.prisma.refund.findUnique({
       where: { id: input.refundId },
@@ -939,9 +976,17 @@ export class OrdersService {
     const actorUserId = refund?.actorUserId ?? null;
 
     await this.prisma.$transaction(async (tx) => {
+      const order = await tx.order.findUnique({
+        where: { id: input.orderId },
+      });
       await tx.order.update({
         where: { id: input.orderId },
-        data: { refundedTotalCents: input.refundedTotalCents },
+        data: {
+          refundedTotalCents: input.refundedTotalCents,
+          ...(input.paymentStatusSummary
+            ? { paymentStatusSummary: input.paymentStatusSummary }
+            : {}),
+        },
       });
 
       const existing = await tx.orderActivity.findMany({
@@ -960,24 +1005,81 @@ export class OrdersService {
           (meta as Record<string, unknown>).refundId === input.refundId
         );
       });
-      if (alreadyRecorded) {
-        return;
+      if (!alreadyRecorded) {
+        await tx.orderActivity.create({
+          data: {
+            orderId: input.orderId,
+            actorUserId,
+            kind: 'payment_refunded',
+            summary: 'Payment refund recorded',
+            metadata: {
+              paymentId: input.paymentId,
+              refundId: input.refundId,
+              refundedTotalCents: input.refundedTotalCents,
+              actorUserId,
+            },
+          },
+        });
       }
 
-      await tx.orderActivity.create({
-        data: {
-          orderId: input.orderId,
-          actorUserId,
-          kind: 'payment_refunded',
-          summary: 'Payment refund recorded',
-          metadata: {
-            paymentId: input.paymentId,
-            refundId: input.refundId,
-            refundedTotalCents: input.refundedTotalCents,
-            actorUserId,
+      if (
+        input.allCapturedFullyRefunded === true &&
+        order &&
+        order.deletedAt == null &&
+        order.status !== OrderStatus.REFUNDED
+      ) {
+        const fromStatus = order.status;
+        const cas = await tx.order.updateMany({
+          where: { id: order.id, status: fromStatus, deletedAt: null },
+          data: {
+            status: OrderStatus.REFUNDED,
+            paymentStatusSummary: 'refunded',
           },
-        },
-      });
+        });
+        if (cas.count === 1) {
+          await tx.orderStatusHistory.create({
+            data: {
+              orderId: order.id,
+              fromStatus,
+              toStatus: OrderStatus.REFUNDED,
+              actorUserId,
+              source: 'payment',
+              reason: 'full_refund_confirmed',
+              metadata: {
+                paymentId: input.paymentId,
+                refundId: input.refundId,
+                refundedTotalCents: input.refundedTotalCents,
+              },
+            },
+          });
+          await tx.orderActivity.create({
+            data: {
+              orderId: order.id,
+              actorUserId,
+              kind: 'status_transition',
+              summary: `${fromStatus} → ${OrderStatus.REFUNDED}`,
+              metadata: {
+                fromStatus,
+                toStatus: OrderStatus.REFUNDED,
+                source: 'payment',
+                refundId: input.refundId,
+              },
+            },
+          });
+          const invIntent = this.lifecycle.inventoryHookForTransition(
+            fromStatus,
+            OrderStatus.REFUNDED,
+          );
+          if (invIntent) {
+            await this.inventory.applyTransitionIntent(
+              invIntent,
+              order.id,
+              actorUserId ?? undefined,
+              tx,
+            );
+          }
+        }
+      }
     });
   }
 
@@ -1200,10 +1302,17 @@ export class OrdersService {
     if (!order || order.totalCents === 0) {
       return;
     }
-    const lifecycle =
-      await this.payments.getLatestPaymentLifecycleForOrder(orderId);
-    if (lifecycle === PaymentLifecycleState.CAPTURED) {
-      return;
+    if (typeof this.payments.getOrderPaymentSummary === 'function') {
+      const summary = await this.payments.getOrderPaymentSummary(orderId);
+      if (summary.totalCapturedCents >= order.totalCents) {
+        return;
+      }
+    } else {
+      const lifecycle =
+        await this.payments.getLatestPaymentLifecycleForOrder(orderId);
+      if (lifecycle === PaymentLifecycleState.CAPTURED) {
+        return;
+      }
     }
     await this.payments.handleOrderPaymentHook('capture_required', orderId);
   }
@@ -1326,6 +1435,66 @@ export class OrdersService {
   }
 
   async transitionOrder(input: TransitionOrderInput) {
+    // Pre-transaction validation & capture-before-commit so payment provider calls
+    // complete and confirm CAPTURED before committing AWAITING_FULFILLMENT.
+    let capturedBeforeCommit = false;
+    const preOrder =
+      this.prisma.order && typeof this.prisma.order.findUnique === 'function'
+        ? await this.prisma.order.findUnique({ where: { id: input.orderId } })
+        : null;
+
+    if (preOrder) {
+      if (preOrder.deletedAt != null) {
+        throw new NotFoundException({
+          code: ErrorCodes.ORD_NOT_FOUND,
+          message: 'Order not found',
+        });
+      }
+      const preCurrent = preOrder.status;
+      const preExpected = input.expectedStatus ?? preCurrent;
+      if (preCurrent !== preExpected) {
+        throw new ConflictException({
+          code: ErrorCodes.ORD_CONFLICT,
+          message: `Order status conflict: expected ${preExpected}, actual ${preCurrent}`,
+        });
+      }
+      this.assertTransitionDomainGuards(preOrder, preCurrent, input);
+
+      if (
+        input.toStatus === OrderStatus.FAILED &&
+        preCurrent !== OrderStatus.FAILED &&
+        this.payments &&
+        preOrder.totalCents > 0
+      ) {
+        await this.assertNoCapturedOrAmbiguousFundsForFailed(preOrder.id);
+      }
+
+      if (
+        input.toStatus === OrderStatus.AWAITING_FULFILLMENT &&
+        preCurrent !== OrderStatus.AWAITING_FULFILLMENT &&
+        preOrder.totalCents > 0 &&
+        this.payments
+      ) {
+        await this.payments.handleOrderPaymentHook(
+          'capture_required',
+          preOrder.id,
+        );
+        capturedBeforeCommit = true;
+      }
+
+      if (
+        input.toStatus === OrderStatus.FULFILLED &&
+        preCurrent !== OrderStatus.FULFILLED &&
+        preOrder.totalCents > 0 &&
+        this.payments
+      ) {
+        await this.assertOrderCapturedForFulfillment(
+          preOrder.id,
+          preOrder.totalCents,
+        );
+      }
+    }
+
     const { result, fromStatus, toStatus } = await this.prisma.$transaction(
       async (tx) => {
         const order = await tx.order.findUnique({
@@ -1339,44 +1508,6 @@ export class OrdersService {
         }
 
         const current = order.status;
-        const expected = input.expectedStatus ?? current;
-        if (current !== expected) {
-          throw new ConflictException({
-            code: ErrorCodes.ORD_CONFLICT,
-            message: `Order status conflict: expected ${expected}, actual ${current}`,
-          });
-        }
-
-        // P14g: clinical approve/decline only via Clinical decision path (source=clinical).
-        // Class D overrideOrder bypasses this method.
-        if (
-          (input.toStatus === OrderStatus.CLINICAL_APPROVED ||
-            input.toStatus === OrderStatus.CLINICAL_DECLINED) &&
-          input.source !== 'clinical'
-        ) {
-          throw new BadRequestException({
-            code: ErrorCodes.ORD_INVALID_TRANSITION,
-            message:
-              'Clinical approve/decline requires the Clinical decision path (source=clinical)',
-          });
-        }
-
-        this.lifecycle.assertTransition(current, input.toStatus);
-
-        // Do not fulfill without captured payment (renewal P14e C10; ONE_TIME Phase 6D).
-        // Zero-total orders have no Payment row — exempt when totalCents === 0.
-        if (input.toStatus === OrderStatus.FULFILLED && order.totalCents > 0) {
-          const lifecycle = this.payments
-            ? await this.payments.getLatestPaymentLifecycleForOrder(order.id)
-            : null;
-          if (lifecycle !== PaymentLifecycleState.CAPTURED) {
-            throw new BadRequestException({
-              code: ErrorCodes.ORD_INVALID_TRANSITION,
-              message: 'Order requires captured payment before fulfillment',
-            });
-          }
-        }
-
         if (current === input.toStatus) {
           return {
             result: order,
@@ -1385,11 +1516,60 @@ export class OrdersService {
           };
         }
 
+        const expected = input.expectedStatus ?? current;
+        if (current !== expected) {
+          if (capturedBeforeCommit) {
+            this.logger.warn(
+              `captured_on_concurrent_transition_conflict orderId=${order.id} expected=${expected} actual=${current}`,
+            );
+          }
+          throw new ConflictException({
+            code: ErrorCodes.ORD_CONFLICT,
+            message: `Order status conflict: expected ${expected}, actual ${current}`,
+          });
+        }
+
+        this.assertTransitionDomainGuards(order, current, input);
+
+        // Fallback payment guards when preOrder was skipped (unit-test tx mocks).
+        if (!preOrder && this.payments && order.totalCents > 0) {
+          if (input.toStatus === OrderStatus.FAILED) {
+            await this.assertNoCapturedOrAmbiguousFundsForFailed(order.id);
+          }
+          if (input.toStatus === OrderStatus.FULFILLED) {
+            await this.assertOrderCapturedForFulfillment(
+              order.id,
+              order.totalCents,
+            );
+          }
+        }
+
         const updated = await tx.order.updateMany({
           where: { id: order.id, status: current, deletedAt: null },
-          data: { status: input.toStatus },
+          data: {
+            status: input.toStatus,
+            ...(capturedBeforeCommit
+              ? { paymentStatusSummary: 'authorized_or_captured' }
+              : {}),
+          },
         });
         if (updated.count !== 1) {
+          const concurrent = await tx.order.findUnique({
+            where: { id: order.id },
+            include: { statusHistory: { orderBy: { createdAt: 'asc' } } },
+          });
+          if (concurrent && concurrent.status === input.toStatus) {
+            return {
+              result: concurrent,
+              fromStatus: concurrent.status,
+              toStatus: concurrent.status,
+            };
+          }
+          if (capturedBeforeCommit) {
+            this.logger.warn(
+              `captured_on_concurrent_transition_conflict orderId=${order.id} actual=${concurrent?.status ?? 'missing'}`,
+            );
+          }
           throw new ConflictException({
             code: ErrorCodes.ORD_CONFLICT,
             message: 'Order was modified concurrently; transition aborted',
@@ -1459,7 +1639,11 @@ export class OrdersService {
       if (inv && this.sideEffects.onInventory) {
         await this.sideEffects.onInventory(inv, result.id);
       }
-      if (pay && this.sideEffects.onPayment) {
+      if (
+        pay &&
+        this.sideEffects.onPayment &&
+        !(capturedBeforeCommit && pay === 'capture_required')
+      ) {
         await this.sideEffects.onPayment(pay, result.id);
       }
       // P14g: mint/attach opaque consultationId via Clinical adapter (not Orders SoT).
@@ -1481,6 +1665,156 @@ export class OrdersService {
     }
 
     return result;
+  }
+
+  private assertTransitionDomainGuards(
+    order: {
+      isRxOrder: boolean;
+      shippedAt: Date | null;
+      trackingNumber: string | null;
+    },
+    current: OrderStatus,
+    input: TransitionOrderInput,
+  ): void {
+    // P14g: clinical approve/decline only via Clinical decision path (source=clinical).
+    if (
+      (input.toStatus === OrderStatus.CLINICAL_APPROVED ||
+        input.toStatus === OrderStatus.CLINICAL_DECLINED) &&
+      input.source !== 'clinical'
+    ) {
+      throw new BadRequestException({
+        code: ErrorCodes.ORD_INVALID_TRANSITION,
+        message:
+          'Clinical approve/decline requires the Clinical decision path (source=clinical)',
+      });
+    }
+
+    if (input.toStatus === OrderStatus.REFUNDED) {
+      throw new BadRequestException({
+        code: ErrorCodes.ORD_INVALID_TRANSITION,
+        message:
+          'REFUNDED status cannot be set manually; it is applied automatically after confirmed full refund',
+      });
+    }
+
+    this.lifecycle.assertTransition(current, input.toStatus);
+
+    if (
+      order.isRxOrder &&
+      input.toStatus === OrderStatus.AWAITING_FULFILLMENT &&
+      current !== OrderStatus.CLINICAL_APPROVED &&
+      current !== OrderStatus.AWAITING_FULFILLMENT
+    ) {
+      throw new BadRequestException({
+        code: ErrorCodes.ORD_INVALID_TRANSITION,
+        message:
+          'Rx order requires clinical approval before entering Processing',
+      });
+    }
+
+    if (
+      current === OrderStatus.FULFILLED &&
+      input.toStatus === OrderStatus.CANCELLED
+    ) {
+      const isDispatched = Boolean(
+        order.shippedAt ||
+        (order.trackingNumber && order.trackingNumber.trim()),
+      );
+      if (isDispatched) {
+        throw new BadRequestException({
+          code: ErrorCodes.ORD_CANCEL_AFTER_DISPATCH_FORBIDDEN,
+          message:
+            'Dispatched orders cannot be cancelled; use Refund Order instead',
+        });
+      }
+    }
+
+    if (
+      input.toStatus === OrderStatus.FAILED &&
+      current !== OrderStatus.FAILED
+    ) {
+      const trimmedReason = input.reason?.trim() ?? '';
+      if (trimmedReason.length < 3) {
+        throw new BadRequestException({
+          code: ErrorCodes.VAL_MISSING_FIELD,
+          message:
+            'A reason (at least 3 characters) is required to mark an order Failed',
+        });
+      }
+    }
+  }
+
+  private async assertNoCapturedOrAmbiguousFundsForFailed(
+    orderId: string,
+  ): Promise<void> {
+    if (!this.payments) {
+      return;
+    }
+    if (typeof this.payments.getOrderPaymentSummary === 'function') {
+      const summary = await this.payments.getOrderPaymentSummary(orderId);
+      if (summary.hasAmbiguousCapture) {
+        throw new ConflictException({
+          code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
+          message:
+            'capture_outcome_ambiguous: reconcile pending capture before marking order Failed',
+        });
+      }
+      if (summary.hasCapturedFunds || summary.hasPendingRefund) {
+        throw new BadRequestException({
+          code: ErrorCodes.ORD_INVALID_TRANSITION,
+          message:
+            'Cannot mark an order with captured or refunding funds as Failed; use Refund Order instead',
+        });
+      }
+      return;
+    }
+    const lifecycle =
+      await this.payments.getLatestPaymentLifecycleForOrder(orderId);
+    if (lifecycle === PaymentLifecycleState.CAPTURE_PENDING) {
+      throw new ConflictException({
+        code: ErrorCodes.PAY_PROVIDER_UNAVAILABLE,
+        message:
+          'capture_outcome_ambiguous: reconcile pending capture before marking order Failed',
+      });
+    }
+    if (
+      lifecycle === PaymentLifecycleState.CAPTURED ||
+      lifecycle === PaymentLifecycleState.REFUND_PENDING ||
+      lifecycle === PaymentLifecycleState.REFUNDED
+    ) {
+      throw new BadRequestException({
+        code: ErrorCodes.ORD_INVALID_TRANSITION,
+        message:
+          'Cannot mark an order with captured or refunding funds as Failed; use Refund Order instead',
+      });
+    }
+  }
+
+  private async assertOrderCapturedForFulfillment(
+    orderId: string,
+    totalCents: number,
+  ): Promise<void> {
+    if (!this.payments) {
+      return;
+    }
+    if (typeof this.payments.getOrderPaymentSummary === 'function') {
+      const summary = await this.payments.getOrderPaymentSummary(orderId);
+      if (summary.totalCapturedCents < totalCents) {
+        throw new BadRequestException({
+          code: ErrorCodes.ORD_INVALID_TRANSITION,
+          message: 'Order requires captured payment before fulfillment',
+        });
+      }
+      return;
+    }
+    const lifecycle =
+      await this.payments.getLatestPaymentLifecycleForOrder(orderId);
+    if (lifecycle !== PaymentLifecycleState.CAPTURED) {
+      throw new BadRequestException({
+        code: ErrorCodes.ORD_INVALID_TRANSITION,
+        message: 'Order requires captured payment before fulfillment',
+      });
+    }
   }
 
   async updateOrderFields(input: UpdateOrderFieldsInput) {
@@ -1665,14 +1999,15 @@ export class OrdersService {
       });
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const visibility = input.visibility ?? NoteVisibility.PRIVATE;
+    const note = await this.prisma.$transaction(async (tx) => {
       await this.requireActiveOrder(tx, input.orderId);
-      const note = await tx.orderNote.create({
+      const created = await tx.orderNote.create({
         data: {
           orderId: input.orderId,
           authorUserId: input.authorUserId,
           body,
-          visibility: input.visibility ?? NoteVisibility.PRIVATE,
+          visibility,
         },
       });
       await tx.orderActivity.create({
@@ -1680,12 +2015,17 @@ export class OrdersService {
           orderId: input.orderId,
           actorUserId: input.authorUserId,
           kind: 'note_added',
-          summary: 'Internal note added',
-          metadata: { noteId: note.id },
+          summary:
+            visibility === NoteVisibility.USER_VISIBLE
+              ? 'User-visible note added'
+              : 'Internal note added',
+          metadata: { noteId: created.id, visibility },
         },
       });
-      return note;
+      return created;
     });
+    const [enriched] = await enrichNotesWithAuthors(this.prisma, [note]);
+    return enriched;
   }
 
   async addAdjustment(input: AddOrderAdjustmentInput) {
@@ -1780,6 +2120,13 @@ export class OrdersService {
       throw new BadRequestException({
         code: ErrorCodes.VAL_INVALID_FORMAT,
         message: 'Invalid override toStatus',
+      });
+    }
+    if (input.toStatus === OrderStatus.REFUNDED) {
+      throw new BadRequestException({
+        code: ErrorCodes.ORD_INVALID_TRANSITION,
+        message:
+          'REFUNDED status cannot be set via override; it is applied automatically after confirmed full refund',
       });
     }
 

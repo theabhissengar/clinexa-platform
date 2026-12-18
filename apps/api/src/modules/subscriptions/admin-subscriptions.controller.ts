@@ -115,9 +115,16 @@ export class AdminSubscriptionsController {
   @Post()
   @RequirePermissions(Permissions.SUB_CREATE)
   @ApiOperation({ summary: 'Guardian administrative create (API-227)' })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description:
+      'Optional idempotency key for safe retries of Guardian subscription creation.',
+  })
   create(
     @Body() dto: AdminCreateSubscriptionDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     return this.subscriptions.createSubscription({
       context: 'guardian',
@@ -127,6 +134,7 @@ export class AdminSubscriptionsController {
       source: 'guardian',
       customer: dto.customer,
       initialOrderId: dto.initialOrderId ?? null,
+      idempotencyKey: idempotencyKey?.trim() || null,
       endsAt: dto.endsAt ? new Date(dto.endsAt) : null,
       shippingPreferenceNotes: dto.shippingPreferenceNotes ?? null,
       opaquePayment: dto.opaquePayment,

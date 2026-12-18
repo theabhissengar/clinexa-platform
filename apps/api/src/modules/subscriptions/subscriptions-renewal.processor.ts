@@ -1291,6 +1291,7 @@ export class SubscriptionsRenewalProcessor {
     orderId?: string | null;
     actorUserId?: string | null;
     source: string;
+    claimToken?: string;
   }): Promise<void> {
     const sub = await this.prisma.subscription.findUnique({
       where: { id: input.subscriptionId },
@@ -1329,14 +1330,21 @@ export class SubscriptionsRenewalProcessor {
       return;
     }
 
-    // Zero-total renewals have no Payment row; otherwise require CAPTURED.
+    // Zero-total renewals have no Payment row; otherwise require confirmed captured funds.
     if (order.totalCents > 0) {
-      const payment = await this.payments.findLatestForOrder(order.id);
-      if (
-        !payment ||
-        payment.lifecycleState !== PaymentLifecycleState.CAPTURED
-      ) {
-        return;
+      if (typeof this.payments.getOrderPaymentSummary === 'function') {
+        const summary = await this.payments.getOrderPaymentSummary(order.id);
+        if (summary.totalCapturedCents < order.totalCents) {
+          return;
+        }
+      } else {
+        const payment = await this.payments.findLatestForOrder(order.id);
+        if (
+          !payment ||
+          payment.lifecycleState !== PaymentLifecycleState.CAPTURED
+        ) {
+          return;
+        }
       }
     }
 
@@ -1352,10 +1360,13 @@ export class SubscriptionsRenewalProcessor {
 
     const advanced = await this.prisma.$transaction(async (tx) => {
       // Conditional claim: only one completion advances the period.
+      // When claimToken is supplied, enforce active lease ownership so a stale
+      // worker cannot overwrite a newer worker's recovery attempt.
       const claimed = await tx.subscriptionRenewalAttempt.updateMany({
         where: {
           subscriptionId: input.subscriptionId,
           billingPeriodKey: input.billingPeriodKey,
+          ...(input.claimToken ? { claimToken: input.claimToken } : {}),
           status: {
             in: [
               SubscriptionRenewalAttemptStatus.PENDING,
@@ -1505,11 +1516,19 @@ export class SubscriptionsRenewalProcessor {
     if (!input.subscriptionId) {
       return;
     }
+    const order = await this.prisma.order.findUnique({
+      where: { id: input.orderId },
+      select: { orderType: true },
+    });
+    const reason =
+      order?.orderType === OrderType.SUBSCRIPTION_INITIAL
+        ? 'clinical_decline_on_initial_order'
+        : 'clinical_decline_on_renewal_order';
     await this.subscriptions.setClinicalRequirement({
       subscriptionId: input.subscriptionId,
       clinicalRequirement: SubscriptionClinicalRequirement.DECLINED_HOLD,
       source: 'payment',
-      reason: 'clinical_decline_on_renewal_order',
+      reason,
     });
     const attempt = await this.prisma.subscriptionRenewalAttempt.findFirst({
       where: {
@@ -1917,37 +1936,8 @@ export class SubscriptionsRenewalProcessor {
       };
     }
 
-    await this.orders.transitionOrder({
-      orderId: input.orderId,
-      toStatus: OrderStatus.AWAITING_FULFILLMENT,
-      actorUserId: input.actorUserId,
-      source: 'clinical',
-      reason: 'renewal_clinical_approve_resume',
-      expectedStatus: OrderStatus.CLINICAL_APPROVED,
-    });
-
-    // transitionOrder fires capture_required → capturePayment → completeRenewalOnCapture.
-    const refreshed = await this.payments.findLatestForOrder(input.orderId);
-    if (refreshed?.lifecycleState === PaymentLifecycleState.CAPTURED) {
-      await this.completeRenewalOnCapture({
-        subscriptionId: input.subscriptionId,
-        billingPeriodKey: input.billingPeriodKey,
-        paymentId: refreshed.id,
-        orderId: input.orderId,
-        actorUserId: input.actorUserId,
-        source: input.source,
-      });
-      return {
-        subscriptionId: input.subscriptionId,
-        billingPeriodKey: input.billingPeriodKey,
-        attemptId: input.attemptId,
-        orderId: input.orderId,
-        paymentId: refreshed.id,
-        outcome: 'succeeded',
-        attemptStatus: SubscriptionRenewalAttemptStatus.SUCCEEDED,
-      };
-    }
-
+    // Capture-before-commit: execute lease-guarded capture first so failed or
+    // ambiguous captures never advance CLINICAL_APPROVED -> AWAITING_FULFILLMENT.
     return this.retryCaptureOnly({
       subscriptionId: input.subscriptionId,
       billingPeriodKey: input.billingPeriodKey,
@@ -1959,6 +1949,7 @@ export class SubscriptionsRenewalProcessor {
       forceOutcome: input.forceOutcome,
       claimToken: input.claimToken,
       leaseSeconds: input.leaseSeconds,
+      advanceOrderFromStatus: OrderStatus.CLINICAL_APPROVED,
     });
   }
 
@@ -1974,6 +1965,7 @@ export class SubscriptionsRenewalProcessor {
     forceOutcome?: 'decline' | 'timeout' | null;
     claimToken?: string;
     leaseSeconds?: number;
+    advanceOrderFromStatus?: OrderStatus;
   }): Promise<ProcessRenewalResult> {
     const leaseSeconds = input.leaseSeconds ?? this.renewalLeaseSeconds();
     const runCapture = () =>
@@ -2054,16 +2046,28 @@ export class SubscriptionsRenewalProcessor {
       };
     }
 
-    // CAPTURED — complete even if lease lost (one-shot / current owner reconciles).
-    await this.completeRenewalOnCapture({
-      subscriptionId: input.subscriptionId,
-      billingPeriodKey: input.billingPeriodKey,
-      paymentId: input.paymentId,
-      orderId: input.orderId,
-      actorUserId: input.actorUserId,
-      source: input.source,
-    });
+    // Confirmed CAPTURED — ensure renewal order enters AWAITING_FULFILLMENT
+    // (capture-before-commit recognizes already-CAPTURED without double-capturing),
+    // then advance billing period under claimToken ownership.
+    if (input.advanceOrderFromStatus) {
+      const currentOrder = await this.prisma.order.findUnique({
+        where: { id: input.orderId },
+        select: { status: true },
+      });
+      if (currentOrder?.status === input.advanceOrderFromStatus) {
+        await this.orders.transitionOrder({
+          orderId: input.orderId,
+          toStatus: OrderStatus.AWAITING_FULFILLMENT,
+          actorUserId: input.actorUserId,
+          source: 'clinical',
+          reason: 'renewal_clinical_approve_resume',
+          expectedStatus: input.advanceOrderFromStatus,
+        });
+      }
+    }
 
+    // If lease was lost before finalizing, do not allow stale worker to overwrite
+    // a newer owner's attempt — only pass claimToken when still owned.
     if (!owned && input.claimToken) {
       return this.inFlightResult({
         subscriptionId: input.subscriptionId,
@@ -2071,9 +2075,19 @@ export class SubscriptionsRenewalProcessor {
         attemptId: input.attemptId,
         orderId: input.orderId,
         paymentId: input.paymentId,
-        attemptStatus: SubscriptionRenewalAttemptStatus.SUCCEEDED,
+        attemptStatus: SubscriptionRenewalAttemptStatus.PROCESSING,
       });
     }
+
+    await this.completeRenewalOnCapture({
+      subscriptionId: input.subscriptionId,
+      billingPeriodKey: input.billingPeriodKey,
+      paymentId: input.paymentId,
+      orderId: input.orderId,
+      actorUserId: input.actorUserId,
+      source: input.source,
+      claimToken: input.claimToken,
+    });
 
     return {
       subscriptionId: input.subscriptionId,
